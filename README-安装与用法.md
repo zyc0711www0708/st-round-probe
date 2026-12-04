@@ -7,10 +7,18 @@
 酒馆 → 顶栏「扩展」→ **Install Extension** → 粘贴：
 
 ```
-https://github.com/18063209265/st-round-probe
+https://github.com/zyc0711www0708/st-round-probe
 ```
 
 装好后刷新页面，右下角出现 🔍。
+
+## 更新（面板里点按钮，不用重装）
+
+面板里有「检查更新」按钮（弹窗里也有）。它先读远端 `manifest.json` 的版本号，发现比本地新就调用酒馆自己的 `POST /api/extensions/update`，更新完自动刷新页面。
+
+**前提**：扩展必须是「URL 安装」克隆下来的 git 仓库，酒馆才有 `.git` 可以 `git pull`。若是把文件手动拷进 `third-party/`，按钮会提示「不是 git 安装，无法自更新」，只能重装或改成 URL 安装。
+
+如果点完刷新后版本号没变，硬刷新一次（浏览器可能缓存了旧 `index.js`）。
 
 ## 安装（本地文件）
 
@@ -35,7 +43,10 @@ SillyTavern/public/scripts/extensions/third-party/st-round-probe/
 
 | 字段 | 含义 | 来源 |
 |---|---|---|
-| `本轮请求次数` | 本轮向 API 发了几次请求 | `CHAT_COMPLETION_PROMPT_READY` |
+| `本轮请求次数` | 本轮向 API 发了几次请求（不含 MVU 与 dry） | `CHAT_COMPLETION_PROMPT_READY` |
+| `网络层实际发出 N 次` | 浏览器真正发到 `chat-completions/generate` 的 HTTP 次数 | 包 `fetch`/`XHR` |
+| `net#… bodyChars/bodyFnv` | 每次请求的 payload 长度与哈希；两次哈希相同＝同一份 payload 发了两遍 | 请求体 |
+| `网络层 body 哈希去重后 N 种` | 上面哈希去重后的种数 | 计算 |
 | `本轮 MESSAGE_RECEIVED` | 本轮收到几条 AI 消息 | `MESSAGE_RECEIVED` |
 | `末条AI消息 index/chars` | 最后一条 AI 消息在 chat 里的下标与字符数 | `chat[]` |
 | `块数 think/game/details/options` | 文本里完整标签块的数量 | 正则提取 |

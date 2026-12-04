@@ -6,10 +6,12 @@
 (() => {
   'use strict';
 
-  const VERSION = '1.6.0';
+  const VERSION = '1.7.0';
   const TAG = `[RoundProbe v${VERSION}]`;
   const INSTANCE = Math.random().toString(36).slice(2, 8);
-  const mode = { opened: false, wired: false, ui: false, requests: 0, dryRequests: 0, mvuRequests: 0, aiMsgs: 0, lastTurn: null, errors: [], boots: 0, reqLog: [] };
+  const REPO_MANIFEST = 'https://raw.githubusercontent.com/zyc0711www0708/st-round-probe/main/manifest.json';
+  const FOLDER = 'st-round-probe';
+  const mode = { opened: false, wired: false, ui: false, requests: 0, dryRequests: 0, mvuRequests: 0, aiMsgs: 0, lastTurn: null, errors: [], boots: 0, reqLog: [], update: null };
 
   const getCtx = () => { try { return globalThis.SillyTavern?.getContext?.() ?? null; } catch { return null; } };
 
@@ -266,6 +268,94 @@
     return false;
   };
 
+  /* ---------- 自更新：调用酒馆自己的扩展更新接口 ---------- */
+  const ST_HEADERS = () => {
+    try {
+      if (typeof globalThis.getRequestHeaders === 'function') return globalThis.getRequestHeaders();
+      if (typeof getCtx()?.getRequestHeaders === 'function') return getCtx().getRequestHeaders();
+    } catch { /* fall through */ }
+    return { 'Content-Type': 'application/json' };
+  };
+  const stPost = async (apiPath, body) => {
+    const r = await fetch(apiPath, {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, ST_HEADERS()),
+      body: JSON.stringify(body),
+    });
+    if (!r.ok) throw new Error(`${apiPath} → HTTP ${r.status} ${(await r.text().catch(() => '')).slice(0, 120)}`);
+    return r.json().catch(() => ({}));
+  };
+  const fetchRemoteVersion = async () => {
+    const r = await fetch(`${REPO_MANIFEST}`, { cache: 'no-store' });
+    if (!r.ok) throw new Error(`取远端 manifest 失败 HTTP ${r.status}`);
+    const m = await r.json();
+    return String(m?.version || '');
+  };
+  const versionNewer = (remote, local) => {
+    const a = String(remote).split('.').map(n => parseInt(n, 10) || 0);
+    const b = String(local).split('.').map(n => parseInt(n, 10) || 0);
+    for (let i = 0; i < Math.max(a.length, b.length); i++) {
+      const x = a[i] || 0, y = b[i] || 0;
+      if (x > y) return true;
+      if (x < y) return false;
+    }
+    return false;
+  };
+  const checkVersionInfo = async () => {
+    let info = null;
+    for (const name of [FOLDER, `third-party/${FOLDER}`]) {
+      try { info = await stPost('/api/extensions/version', { extensionName: name }); if (info) break; }
+      catch (e) { if (!/HTTP 404/.test(String(e.message))) throw e; }
+    }
+    const remote = await fetchRemoteVersion().catch(() => '');
+    mode.update = { local: VERSION, remote, commit: info?.currentCommitHash || '', isUpToDate: info?.isUpToDate ?? null, isRepo: !!info?.currentCommitHash };
+    return mode.update;
+  };
+  const doUpdate = async () => {
+    // 依赖：扩展必须以「URL 安装」方式克隆成 git 仓库，酒馆才有 .git 可 pull
+    const info = await checkVersionInfo();
+    if (!info.isRepo) {
+      toast('warning', '本扩展不是 git 安装，酒馆没有 .git 可拉取；只能重装 zip 或改成 URL 安装');
+      return { ok: false, reason: 'no-git' };
+    }
+    if (info.remote && !versionNewer(info.remote, info.local)) {
+      toast('info', `已是最新（本地 ${info.local} / 远端 ${info.remote}）`);
+      return { ok: true, reason: 'latest' };
+    }
+    let res = null;
+    for (const name of [FOLDER, `third-party/${FOLDER}`]) {
+      try { res = await stPost('/api/extensions/update', { extensionName: name }); break; }
+      catch (e) { if (!/HTTP 404/.test(String(e.message))) throw e; }
+    }
+    toast('success', `更新完成，2 秒后自动刷新页面（commit ${res?.shortCommitHash || '?'}）`);
+    setTimeout(() => location.reload(), 2000);
+    return { ok: true, reason: 'updated', res };
+  };
+  const updateFlow = async () => {
+    try {
+      const info = await checkVersionInfo();
+      const newer = info.remote && versionNewer(info.remote, info.local);
+      if (!info.isRepo) {
+        toast('warning', `当前 ${info.local}，远端 ${info.remote || '未知'}；但本扩展不是 git 安装，无法自更新`);
+        return;
+      }
+      if (!newer) {
+        toast('info', `已是最新（${info.local}）`);
+        return;
+      }
+      const popup = getCtx()?.callGenericPopup;
+      const POPUP_TYPE = getCtx()?.POPUP_TYPE;
+      if (typeof popup === 'function' && POPUP_TYPE?.CONFIRM) {
+        const yes = await popup(`发现新版本 ${info.local} → ${info.remote}，现在更新并刷新？`, POPUP_TYPE.CONFIRM);
+        if (!yes) return;
+      }
+      await doUpdate();
+    } catch (e) {
+      toast('error', `更新失败：${e.message}`);
+      showFatal('更新失败', e);
+    }
+  };
+
   /* ---------- 原生弹窗 ---------- */
   const escapeHtml = (s) => String(s ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
   const openViaPopup = async () => {
@@ -281,12 +371,14 @@
         { text: '复制事实', result: 1 },
         { text: '复制原文', result: 2 },
         { text: '复制JSON', result: 3 },
+        { text: '更新扩展', result: 4 },
         { text: '关闭', result: 0 },
       ],
     });
     if (result === 1) { const ok = await copyText(factsText()); toast(ok ? 'success' : 'warning', ok ? '事实已复制' : '复制失败，请长按文字手动选'); }
     if (result === 2) { const ok = await copyText(rawText()); toast(ok ? 'success' : 'warning', ok ? '原文已复制' : '复制失败，请长按文字手动选'); }
     if (result === 3) { const ok = await copyText(jsonText()); toast(ok ? 'success' : 'warning', ok ? 'JSON 已复制' : '复制失败，请长按文字手动选'); }
+    if (result === 4) await updateFlow();
     return true;
   };
 
@@ -315,15 +407,17 @@
           <button type="button" data-rp="copy-facts" style="${S.primary}">复制事实</button>
           <button type="button" data-rp="copy-raw" style="${S.btn}">复制原文</button>
           <button type="button" data-rp="copy-json" style="${S.btn}">复制JSON</button>
+          <button type="button" data-rp="update" style="${S.btn}">检查更新</button>
         </div>`;
       document.body.appendChild(panel);
-      panel.querySelector('#rp-close').addEventListener('click', () => { panel.style.display = 'none'; mode.opened = false; });
+      panel.querySelector('#rp-close')?.addEventListener('click', () => { panel.style.display = 'none'; mode.opened = false; });
       panel.querySelectorAll('[data-rp]').forEach(b => b.addEventListener('click', async () => {
         const act = b.dataset.rp;
         if (act === 'refresh') renderPanel();
         if (act === 'copy-facts') { const ok = await copyText(factsText()); toast(ok ? 'success' : 'warning', ok ? '已复制' : '复制失败，长按选'); }
         if (act === 'copy-raw') { const ok = await copyText(rawText()); toast(ok ? 'success' : 'warning', ok ? '已复制原文' : '复制失败，长按选'); }
         if (act === 'copy-json') { const ok = await copyText(jsonText()); toast(ok ? 'success' : 'warning', ok ? '已复制JSON' : '复制失败，长按选'); }
+        if (act === 'update') { b.disabled = true; try { await updateFlow(); } finally { b.disabled = false; } }
       }));
     }
     if (!document.getElementById('rp-fab')) {
@@ -440,6 +534,7 @@
     version: VERSION, instance: INSTANCE,
     facts: factsText, json: jsonText, raw: rawText, open: openAll, show: openFallbackPanel,
     copyFacts: async () => { const ok = await copyText(factsText()); toast(ok ? 'success' : 'warning', ok ? '已复制' : '复制失败'); return ok; },
+    update: updateFlow, checkUpdate: checkVersionInfo, forceUpdate: doUpdate,
     diag: () => ({ version: VERSION, instance: INSTANCE, boots: mode.boots, wired: mode.wired, requests: mode.requests, dryRequests: mode.dryRequests, mvuRequests: mode.mvuRequests, reqLog: mode.reqLog.slice(), netLog: netLog().slice(), netInstances: netRef().instances, wandItem: !!document.getElementById('rp-wand-item'), errors: mode.errors.slice() }),
   };
   console.log(TAG, '已加载', new Date().toLocaleString('zh-CN'));
