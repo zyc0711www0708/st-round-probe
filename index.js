@@ -6,7 +6,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '1.8.0';
+  const VERSION = '1.9.0';
   const TAG = `[RoundProbe v${VERSION}]`;
   const INSTANCE = Math.random().toString(36).slice(2, 8);
   const REPO_MANIFEST = 'https://raw.githubusercontent.com/zyc0711www0708/st-round-probe/main/manifest.json';
@@ -93,17 +93,24 @@
         const t0 = performance.now();
         const p = origFetch.apply(this, args);
         if (entry && p && typeof p.then === 'function') {
-          return Promise.resolve(p).then(async (res) => {
+          return Promise.resolve(p).then((res) => {
             entry.status = res?.status ?? null;
             entry.ms = Math.round(performance.now() - t0);
+            /* 旁路读取原始响应（不阻塞酒馆自己的流）：用来判断「重复是在网络层就已存在」还是「酒馆组装时才出现」 */
             try {
-              const ct = String(res?.headers?.get?.('content-type') || '');
-              if (res && res.body && typeof res.clone === 'function' && /json/.test(ct)) {
-                const txt = await res.clone().text();
-                entry.respChars = txt.length;
-                entry.toolCalls = (txt.match(/"tool_calls"/g) || []).length;
+              if (res && typeof res.clone === 'function') {
+                const dup = res.clone();
+                Promise.resolve().then(() => dup.text()).then((txt) => {
+                  try {
+                    entry.rawChars = txt.length;
+                    entry.rawThink = (txt.match(/<think_nya~?>/g) || []).length;
+                    entry.rawGame = (txt.match(/<game~?>/g) || []).length;
+                    entry.sseData = (txt.match(/^\s*data:/gm) || []).length;
+                    entry.rawFnv = fnv(txt);
+                  } catch { /* ignore */ }
+                }).catch(() => { entry.rawErr = true; });
               }
-            } catch { /* optional */ }
+            } catch { /* ignore */ }
             return res;
           }, (err) => { entry.status = 'ERR'; entry.ms = Math.round(performance.now() - t0); throw err; });
         }
@@ -231,6 +238,7 @@
     for (const nl of F.net_log) {
       const kind = nl.pmvu ? 'MVU' : (nl.pmsgs ? '正文' : '?');
       L.push(`  net#${nl.n} ${nl.t} [${kind}] status=${nl.status ?? '未完成'} ms=${nl.ms ?? '?'} bodyChars=${nl.bchars ?? '?'} bodyFnv=${nl.bfnv ?? '?'} stream=${nl.stream ?? '?'} 载荷消息=${nl.pmsgs ?? '?'} 末条头=${nl.phead ?? '?'}`);
+      if (nl.rawChars != null) L.push(`      原始响应 rawChars=${nl.rawChars} rawFnv=${nl.rawFnv} 其中 <think_nya> 出现 ${nl.rawThink} 次 / <game> 出现 ${nl.rawGame} 次 / SSE data 行 ${nl.sseData}`);
     }
     if (F.net_log.length) {
       const hv = F.net_log.map(x => x.bfnv).filter(Boolean);

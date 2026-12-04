@@ -1,11 +1,11 @@
-{
-  "display_name": "Round Probe · 本轮事实采集",
+﻿{
+  "display_name": "Round Probe 路 鏈疆浜嬪疄閲囬泦",
   "loading_order": 120,
   "requires": [],
   "optional": [],
   "js": "index.js",
   "css": "style.css",
   "author": "zyc0711www0708",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "homePage": "https://github.com/zyc0711www0708/st-round-probe"
 }
