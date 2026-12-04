@@ -1,42 +1,37 @@
-/* Round Probe v1.1.0 —— 本轮事实采集器
- * 设计前提：界面不依赖 style.css，全部内联样式；任何异常都想办法显示出来。
- * 入口三个：右下角悬浮按钮、魔法棒菜单项、/rp 斜杠命令。
+/* Round Probe v1.2.0 —— 本轮事实采集器
+ * v1.2 改动：不再依赖自建悬浮面板。点击入口后直接调用酒馆自带的弹窗
+ * (callGenericPopup)，弹窗里显示事实并提供「复制事实/复制原文/复制JSON」。
+ * 自建面板只留作弹窗不可用时的兜底。
  */
 (() => {
   'use strict';
 
-  const VERSION = '1.1.0';
+  const VERSION = '1.2.0';
   const TAG = `[RoundProbe v${VERSION}]`;
-  const mode = { opened: false, wired: false, ui: false, requests: 0, aiMsgs: 0, lastTurn: null, errors: [] };
+  const mode = { opened: false, wired: false, ui: false, requests: 0, aiMsgs: 0, lastTurn: null, errors: [], boots: 0 };
 
-  /* ---------- 0. 先挂错误出口，后做任何事 ---------- */
+  const getCtx = () => { try { return globalThis.SillyTavern?.getContext?.() ?? null; } catch { return null; } };
+
+  /* ---------- 0. 错误出口 ---------- */
   const showFatal = (where, err) => {
     try {
       const text = `${where}: ${err && (err.stack || err.message || err)}`;
       mode.errors.push(text);
       console.error(TAG, text);
+      const toastr = getCtx()?.toastr || globalThis.toastr;
+      if (toastr?.error) { toastr.error(text.slice(0, 400), `RoundProbe ${VERSION} 出错`); }
       let bar = document.getElementById('rp-fatal');
-      if (!bar) {
+      if (!bar && document.body) {
         bar = document.createElement('div');
         bar.id = 'rp-fatal';
         bar.style.cssText = 'position:fixed;left:8px;right:8px;bottom:8px;z-index:2147483647;background:#b3261e;color:#fff;font:12px/1.5 monospace;padding:8px 10px;border-radius:8px;white-space:pre-wrap;word-break:break-all;max-height:40vh;overflow:auto;';
-        document.body?.appendChild(bar);
+        document.body.appendChild(bar);
       }
-      bar.textContent = `RoundProbe 出错（把这段发出去）\n${mode.errors.slice(-3).join('\n')}`;
-    } catch { /* 连错误都显示不出来就只能放弃 */ }
+      if (bar) bar.textContent = `RoundProbe 出错（把这段发出去）\n${mode.errors.slice(-3).join('\n')}`;
+    } catch { /* ignore */ }
   };
 
-  window.addEventListener('error', (e) => {
-    const src = String(e.filename || '');
-    if (src.includes('st-round-probe') || src.includes('round-probe')) showFatal('脚本异常', e.error || e.message);
-  });
-  window.addEventListener('unhandledrejection', (e) => {
-    const s = String(e.reason?.stack || e.reason || '');
-    if (s.includes('st-round-probe') || s.includes('round-probe')) showFatal('未处理 Promise', e.reason);
-  });
-
-  /* ---------- 1. 采集逻辑（纯函数） ---------- */
-  const getCtx = () => { try { return globalThis.SillyTavern?.getContext?.() ?? null; } catch { return null; } };
+  /* ---------- 1. 采集 ---------- */
   const norm = (s) => String(s ?? '').replace(/\r\n?/g, '\n').replace(/[ \t\u3000]+/g, ' ').replace(/\n{2,}/g, '\n').trim();
   const fnv = (s) => { let h = 0x811c9dc5; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; } return h.toString(16).padStart(8, '0'); };
   const blocksOf = (text, name) => {
@@ -64,11 +59,12 @@
     const F = {
       plugin: VERSION,
       time: new Date().toLocaleString('zh-CN'),
-      model: String(c?.chatMetadata?.main_model || c?.chatMetadata?.model || globalThis.oai_settings?.openai_model || ''),
+      model: String(c?.chatMetadata?.main_model || c?.chatMetadata?.model || ''),
       preset: String(c?.chatMetadata?.preset_name || ''),
       chat_length: Array.isArray(c?.chat) ? c.chat.length : -1,
       requests: turn.requests,
       ai_msgs: turn.aiMsgs,
+      wired: mode.wired,
       msg_index: index,
       msg_chars: 0,
       blocks: {},
@@ -106,6 +102,7 @@
     L.push(`时间 ${F.time}`);
     L.push(`模型 ${F.model || '（空）'} | 预设 ${F.preset || '（空）'}`);
     L.push(`聊天消息总数 ${F.chat_length}`);
+    L.push(`事件已挂接 ${F.wired}`);
     L.push(`本轮请求次数 CHAT_COMPLETION_PROMPT_READY = ${F.requests}`);
     L.push(`本轮 MESSAGE_RECEIVED = ${F.ai_msgs}`);
     L.push(`末条AI消息 index=${F.msg_index} chars=${F.msg_chars}`);
@@ -124,10 +121,66 @@
   const jsonText = () => JSON.stringify(buildFacts(), null, 1);
   const rawText = () => { const { msg } = lastAssistant(); return msg ? String(msg.mes ?? '') : ''; };
 
-  /* ---------- 2. 界面（全内联样式） ---------- */
+  /* ---------- 2. 复制 ---------- */
+  const copyText = async (text) => {
+    if (!text) return false;
+    try { if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); return true; } } catch { /* next */ }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', 'readonly');
+      ta.style.cssText = 'position:fixed;top:-1000px;left:0;opacity:0;';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      ta.setSelectionRange(0, text.length);
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return ok;
+    } catch { return false; }
+  };
+
+  const toast = (kind, msg) => {
+    const t = getCtx()?.toastr || globalThis.toastr;
+    if (t?.[kind]) { t[kind](msg, `Round Probe ${VERSION}`); return true; }
+    return false;
+  };
+
+  /* ---------- 3. 主入口：酒馆原生弹窗 ---------- */
+  const escapeHtml = (s) => String(s ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+
+  const openViaPopup = async () => {
+    const c = getCtx();
+    const popup = c?.callGenericPopup;
+    const POPUP_TYPE = c?.POPUP_TYPE;
+    if (typeof popup !== 'function' || !POPUP_TYPE?.CONFIRM) return false;
+
+    const facts = factsText();
+    const html = `<div style="max-height:55vh;overflow:auto;text-align:left">
+      <pre style="white-space:pre-wrap;word-break:break-all;font:12px/1.45 monospace;margin:0;color:var(--SmartThemeBodyColor,#ddd)">${escapeHtml(facts)}</pre>
+    </div>`;
+
+    const result = await popup(html, POPUP_TYPE.CONFIRM, '', {
+      wide: true,
+      large: true,
+      allowVerticalScrolling: true,
+      customButtons: [
+        { text: '复制事实', result: 1 },
+        { text: '复制原文', result: 2 },
+        { text: '复制JSON', result: 3 },
+        { text: '关闭', result: 0 },
+      ],
+    });
+
+    if (result === 1) { const ok = await copyText(factsText()); toast(ok ? 'success' : 'warning', ok ? '事实已复制，去粘贴' : '复制失败，请长按文字手动选'); }
+    if (result === 2) { const ok = await copyText(rawText()); toast(ok ? 'success' : 'warning', ok ? '原文已复制' : '复制失败，请长按文字手动选'); }
+    if (result === 3) { const ok = await copyText(jsonText()); toast(ok ? 'success' : 'warning', ok ? 'JSON 已复制' : '复制失败，请长按文字手动选'); }
+    return true;
+  };
+
+  /* ---------- 4. 兜底：自建面板 ---------- */
   const S = {
     fab: 'position:fixed;right:10px;bottom:86px;z-index:2147483000;width:46px;height:46px;border-radius:50%;border:1px solid rgba(0,0,0,.25);background:#3d7eff;color:#fff;font-size:20px;line-height:44px;text-align:center;box-shadow:0 2px 10px rgba(0,0,0,.28);cursor:pointer;user-select:none;padding:0;',
-    badge: 'position:absolute;top:-4px;right:-4px;min-width:16px;height:16px;border-radius:8px;background:#ff4d4f;color:#fff;font:10px/16px sans-serif;text-align:center;padding:0 3px;',
     panel: 'position:fixed;left:0;right:0;bottom:0;z-index:2147483001;background:#1b1b1f;color:#e8e8ea;border-radius:12px 12px 0 0;box-shadow:0 -6px 24px rgba(0,0,0,.45);padding:10px 10px 14px;display:none;',
     head: 'display:flex;justify-content:space-between;align-items:center;font:600 14px/1.5 sans-serif;margin-bottom:8px;',
     close: 'border:0;background:transparent;color:#bbb;font-size:22px;line-height:1;padding:0 6px;cursor:pointer;',
@@ -137,32 +190,14 @@
     primary: 'flex:1 1 30%;min-width:96px;padding:10px 8px;border-radius:8px;border:1px solid #3d7eff;background:#3d7eff;color:#fff;font:600 13px/1 sans-serif;cursor:pointer;',
   };
 
-  const ensureUi = () => {
-    if (mode.ui && document.getElementById('rp-fab')) return true;
+  const ensureFallbackUi = () => {
     if (!document.body) return false;
-
-    if (!document.getElementById('rp-fab')) {
-      const fab = document.createElement('button');
-      fab.id = 'rp-fab';
-      fab.type = 'button';
-      fab.title = `Round Probe v${VERSION}`;
-      fab.style.cssText = S.fab;
-      fab.textContent = '🔍';
-      const badge = document.createElement('span');
-      badge.id = 'rp-badge';
-      badge.style.cssText = S.badge;
-      badge.textContent = '0';
-      fab.appendChild(badge);
-      fab.addEventListener('click', () => toggle());
-      document.body.appendChild(fab);
-    }
-
     if (!document.getElementById('rp-panel')) {
       const panel = document.createElement('div');
       panel.id = 'rp-panel';
       panel.style.cssText = S.panel;
       panel.innerHTML = `
-        <div style="${S.head}"><span id="rp-title">本轮事实</span><button type="button" id="rp-close" style="${S.close}">×</button></div>
+        <div style="${S.head}"><span>本轮事实</span><button type="button" id="rp-close" style="${S.close}">×</button></div>
         <textarea id="rp-report" readonly spellcheck="false" style="${S.ta}"></textarea>
         <div style="${S.bar}">
           <button type="button" data-rp="refresh" style="${S.btn}">重扫</button>
@@ -171,21 +206,55 @@
           <button type="button" data-rp="copy-json" style="${S.btn}">复制JSON</button>
         </div>`;
       document.body.appendChild(panel);
-      panel.querySelector('#rp-close').addEventListener('click', () => toggle(false));
-      panel.querySelectorAll('[data-rp]').forEach(b => b.addEventListener('click', (ev) => {
+      panel.querySelector('#rp-close').addEventListener('click', () => { panel.style.display = 'none'; mode.opened = false; });
+      panel.querySelectorAll('[data-rp]').forEach(b => b.addEventListener('click', async () => {
         const act = b.dataset.rp;
-        if (act === 'refresh') render();
-        if (act === 'copy-facts') copy(factsText(), b);
-        if (act === 'copy-raw') copy(rawText(), b);
-        if (act === 'copy-json') copy(jsonText(), b);
+        if (act === 'refresh') renderPanel();
+        if (act === 'copy-facts') { const ok = await copyText(factsText()); toast(ok ? 'success' : 'warning', ok ? '已复制' : '复制失败，长按选'); }
+        if (act === 'copy-raw') { const ok = await copyText(rawText()); toast(ok ? 'success' : 'warning', ok ? '已复制原文' : '复制失败，长按选'); }
+        if (act === 'copy-json') { const ok = await copyText(jsonText()); toast(ok ? 'success' : 'warning', ok ? '已复制JSON' : '复制失败，长按选'); }
       }));
     }
-
-    ensureWandItem();
+    if (!document.getElementById('rp-fab')) {
+      const fab = document.createElement('button');
+      fab.id = 'rp-fab';
+      fab.type = 'button';
+      fab.title = `Round Probe v${VERSION}`;
+      fab.style.cssText = S.fab;
+      fab.textContent = '🔍';
+      fab.addEventListener('click', () => openAll());
+      document.body.appendChild(fab);
+    }
     mode.ui = true;
     return true;
   };
 
+  const renderPanel = () => {
+    const ta = document.getElementById('rp-report');
+    if (ta) ta.value = factsText();
+  };
+
+  const openFallbackPanel = () => {
+    ensureFallbackUi();
+    const panel = document.getElementById('rp-panel');
+    if (!panel) return false;
+    renderPanel();
+    panel.style.display = 'block';
+    mode.opened = true;
+    return true;
+  };
+
+  /* ---------- 5. 统一入口 ---------- */
+  const openAll = async () => {
+    try {
+      const ok = await openViaPopup();
+      if (ok) return;
+      console.log(TAG, '原生弹窗不可用，改用自建面板');
+      openFallbackPanel();
+    } catch (e) { showFatal('打开面板失败', e); openFallbackPanel(); }
+  };
+
+  /* ---------- 6. 魔法棒菜单项 ---------- */
   const ensureWandItem = () => {
     const menu = document.getElementById('extensionsMenu');
     if (!menu) return false;
@@ -195,116 +264,81 @@
     item.className = 'list-group-item flex-container flexGap5 interactable';
     item.tabIndex = 0;
     item.innerHTML = '<div class="fa-solid fa-magnifying-glass"></div><span>Round Probe</span>';
-    item.addEventListener('click', () => toggle(true));
+    item.addEventListener('click', (ev) => { ev.preventDefault(); ev.stopPropagation(); openAll(); });
     menu.appendChild(item);
     const wandBtn = document.getElementById('extensionsMenuButton');
     if (wandBtn) wandBtn.style.display = 'flex';
     return true;
   };
 
-  const toggle = (open) => {
-    const want = typeof open === 'boolean' ? open : !mode.opened;
-    mode.opened = want;
-    ensureUi();
-    const panel = document.getElementById('rp-panel');
-    if (panel) panel.style.display = want ? 'block' : 'none';
-    const fab = document.getElementById('rp-fab');
-    if (fab) fab.style.display = want ? 'none' : 'block';
-    if (want) render();
-  };
-
-  const render = () => {
-    const ta = document.getElementById('rp-report');
-    if (!ta) return;
-    ta.value = factsText();
-    const badge = document.getElementById('rp-badge');
-    if (badge) badge.textContent = String(mode.requests);
-  };
-
-  const copy = async (text, el) => {
-    if (!text) { flash(el, '没有内容可复制'); return; }
-    let ok = false;
-    try { if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); ok = true; } } catch { /* next */ }
-    if (!ok) {
-      try {
-        const ta = document.getElementById('rp-report');
-        const backup = ta.value;
-        ta.value = text;
-        ta.removeAttribute('readonly');
-        ta.focus(); ta.select(); ta.setSelectionRange(0, text.length);
-        ok = document.execCommand('copy');
-        ta.setAttribute('readonly', 'readonly');
-        ta.value = backup;
-      } catch { ok = false; }
-    }
-    flash(el, ok ? '已复制 ✓' : '复制失败，长按文本选');
-  };
-  const flash = (el, msg) => {
-    if (!el) return;
-    const old = el.textContent;
-    el.textContent = msg;
-    setTimeout(() => { el.textContent = old; }, 2000);
-  };
-
-  /* ---------- 3. 事件计数 ---------- */
+  /* ---------- 7. 事件计数 ---------- */
   const wire = () => {
     const c = getCtx();
     const es = c?.eventSource || globalThis.eventSource;
     const et = c?.eventTypes || globalThis.event_types || {};
     if (!es || typeof es.on !== 'function' || mode.wired) return !!mode.wired;
-    const on = (key, fallback, fn) => {
-      const t = et?.[key] ?? fallback;
-      if (!t) return false;
-      es.on(t, fn);
-      return true;
-    };
+    const on = (key, fallback, fn) => { const t = et?.[key] ?? fallback; if (t) { es.on(t, fn); return true; } return false; };
     on('MESSAGE_SENT', 'message_sent', () => { mode.requests = 0; mode.aiMsgs = 0; mode.lastTurn = null; });
-    on('GENERATION_STARTED', 'generation_started', () => { if (mode.requests === 0) { mode.requests = 0; mode.aiMsgs = 0; mode.lastTurn = null; } });
-    on('CHAT_COMPLETION_PROMPT_READY', 'chat_completion_prompt_ready', () => {
-      mode.requests += 1;
-      const badge = document.getElementById('rp-badge');
-      if (badge) badge.textContent = String(mode.requests);
-      if (mode.opened) render();
-    });
-    on('MESSAGE_RECEIVED', 'message_received', () => {
-      mode.aiMsgs += 1;
-      mode.lastTurn = { requests: mode.requests, aiMsgs: mode.aiMsgs };
-      if (mode.opened) render();
-    });
+    on('CHAT_COMPLETION_PROMPT_READY', 'chat_completion_prompt_ready', () => { mode.requests += 1; });
+    on('MESSAGE_RECEIVED', 'message_received', () => { mode.aiMsgs += 1; mode.lastTurn = { requests: mode.requests, aiMsgs: mode.aiMsgs }; });
     mode.wired = true;
     console.log(TAG, '事件已挂接');
     return true;
   };
 
-  /* ---------- 4. 启动 ---------- */
+  /* ---------- 8. 启动 ---------- */
   const start = () => {
-    try { ensureUi(); } catch (e) { showFatal('建界面失败', e); }
+    mode.boots += 1;
+    try { ensureFallbackUi(); } catch (e) { showFatal('建界面失败', e); }
     try { wire(); } catch (e) { showFatal('挂事件失败', e); }
     let n = 0;
     const timer = setInterval(() => {
       n += 1;
-      try { if (!document.getElementById('rp-fab')) ensureUi(); } catch (e) { showFatal('补建界面失败', e); }
-      try { if (!mode.wired) wire(); } catch (e) { showFatal('补挂事件失败', e); }
-      if (document.getElementById('rp-wand-item') && mode.wired) { clearInterval(timer); console.log(TAG, '启动完成'); }
-      if (n > 240) clearInterval(timer); // 最多等 2 分钟
+      try { ensureWandItem(); } catch (e) { showFatal('补建菜单项失败', e); }
+      try { if (!mode.wired) wire(); } catch { /* retry */ }
+      try { ensureFallbackUi(); } catch { /* retry */ }
+      if (document.getElementById('rp-wand-item') && mode.wired) { clearInterval(timer); console.log(TAG, '启动完成，入口就绪'); }
+      if (n > 240) clearInterval(timer);
     }, 500);
+    try { ensureWandItem(); } catch { /* retry in timer */ }
   };
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
   else start();
 
-  /* 斜杠命令兜底：/rp 打开面板 */
+  /* 斜杠命令 /rp */
   try {
     const c = getCtx();
     if (c?.SlashCommandParser && c?.SlashCommand?.fromProps) {
       c.SlashCommandParser.addCommandObject(c.SlashCommand.fromProps({
         name: 'rp',
-        callback: () => { toggle(true); return ''; },
+        callback: () => { openAll(); return ''; },
         helpString: '打开 Round Probe 本轮事实面板',
       }));
     }
   } catch (e) { console.log(TAG, '斜杠命令注册失败（不影响使用）', e?.message); }
 
-  globalThis.roundProbe = { version: VERSION, facts: factsText, json: jsonText, raw: rawText, show: () => toggle(true), state: () => ({ ...mode }) };
+  globalThis.roundProbe = {
+    version: VERSION,
+    facts: factsText,
+    json: jsonText,
+    raw: rawText,
+    open: openAll,
+    show: openFallbackPanel,
+    copyFacts: async () => { const ok = await copyText(factsText()); toast(ok ? 'success' : 'warning', ok ? '已复制' : '复制失败'); return ok; },
+    diag: () => ({
+      version: VERSION,
+      boots: mode.boots,
+      wired: mode.wired,
+      hasPopup: typeof getCtx()?.callGenericPopup === 'function',
+      hasPopupType: !!getCtx()?.POPUP_TYPE?.CONFIRM,
+      hasToastr: !!getCtx()?.toastr,
+      wandItem: !!document.getElementById('rp-wand-item'),
+      menuFound: !!document.getElementById('extensionsMenu'),
+      panel: !!document.getElementById('rp-panel'),
+      fab: !!document.getElementById('rp-fab'),
+      errors: mode.errors.slice(),
+    }),
+  };
   console.log(TAG, '已加载', new Date().toLocaleString('zh-CN'));
 })();
