@@ -108,6 +108,8 @@ const hhmmss = (t) => new Date(t).toTimeString().slice(0, 8);
                 Promise.resolve().then(() => dup.text()).then((txt) => {
                   try {
                     entry.rawChars = txt.length;
+                    entry.totalMs = Math.round(performance.now() - t0);
+                    entry.rawDone = hhmmss(performance.now());
                     const plain = txt.replace(/\\u003c/g, '<').replace(/\\u003e/g, '>').replace(/\\"/g, '"');
                     entry.rawThink = (plain.match(/<think_nya~?>/g) || []).length;
                     entry.rawGame = (plain.match(/<game~?>/g) || []).length;
@@ -251,7 +253,7 @@ const hhmmss = (t) => new Date(t).toTimeString().slice(0, 8);
     L.push(`网络层：实际发出 ${F.net_count} 次`);
     for (const nl of F.net_log) {
       const kind = nl.pmvu ? 'MVU' : (nl.pmsgs ? '正文' : '?');
-      L.push(`  net#${nl.n} ${nl.start || nl.t}→${nl.end || '未完成'} [${kind}] status=${nl.status ?? '未完成'} ms=${nl.ms ?? '?'} usage=${nl.usage || '无'} bodyChars=${nl.bchars ?? '?'} bodyFnv=${nl.bfnv ?? '?'} stream=${nl.stream ?? '?'} 载荷消息=${nl.pmsgs ?? '?'} 末条头=${nl.phead ?? '?'}`);
+      L.push(`  net#${nl.n} ${nl.start || nl.t}→${nl.end || '未完成'} [${kind}] status=${nl.status ?? '未完成'} TTFB=${nl.ms ?? '?'}ms 全程=${nl.totalMs != null ? nl.totalMs + 'ms(' + nl.rawDone + ')' : '未测完'} usage=${nl.usage || '无'} bodyChars=${nl.bchars ?? '?'} bodyFnv=${nl.bfnv ?? '?'} stream=${nl.stream ?? '?'} 载荷消息=${nl.pmsgs ?? '?'} 末条头=${nl.phead ?? '?'}`);
       if (nl.rawChars != null) L.push(`      原始响应 rawChars=${nl.rawChars} rawFnv=${nl.rawFnv} 其中 <think_nya> 出现 ${nl.rawThink} 次 / <game> 出现 ${nl.rawGame} 次 / SSE data 行 ${nl.sseData}`);
     }
     if (F.net_log.length) {
