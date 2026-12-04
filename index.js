@@ -1,14 +1,14 @@
-/* Round Probe v1.2.0 —— 本轮事实采集器
- * v1.2 改动：不再依赖自建悬浮面板。点击入口后直接调用酒馆自带的弹窗
- * (callGenericPopup)，弹窗里显示事实并提供「复制事实/复制原文/复制JSON」。
- * 自建面板只留作弹窗不可用时的兜底。
+/* Round Probe v1.3.0 —— 本轮事实采集器
+ * v1.3 新增：每次请求的消息条数/末条消息角色（判断第二次请求有没有带回 tool 结果）、
+ *            extra.model / extra.api / extra.reasoning 长度、相邻两条 AI 消息是否各有双份。
+ * 原则不变：只报事实，不下结论。
  */
 (() => {
   'use strict';
 
-  const VERSION = '1.2.0';
+  const VERSION = '1.3.0';
   const TAG = `[RoundProbe v${VERSION}]`;
-  const mode = { opened: false, wired: false, ui: false, requests: 0, aiMsgs: 0, lastTurn: null, errors: [], boots: 0 };
+  const mode = { opened: false, wired: false, ui: false, requests: 0, aiMsgs: 0, lastTurn: null, errors: [], boots: 0, reqLog: [] };
 
   const getCtx = () => { try { return globalThis.SillyTavern?.getContext?.() ?? null; } catch { return null; } };
 
@@ -19,7 +19,7 @@
       mode.errors.push(text);
       console.error(TAG, text);
       const toastr = getCtx()?.toastr || globalThis.toastr;
-      if (toastr?.error) { toastr.error(text.slice(0, 400), `RoundProbe ${VERSION} 出错`); }
+      if (toastr?.error) toastr.error(text.slice(0, 400), `RoundProbe ${VERSION} 出错`);
       let bar = document.getElementById('rp-fatal');
       if (!bar && document.body) {
         bar = document.createElement('div');
@@ -43,54 +43,76 @@
   };
   const clip = (s, n = 40) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n)}…` : t; };
 
-  const lastAssistant = () => {
+  const aiMessages = () => {
     const chat = Array.isArray(getCtx()?.chat) ? getCtx().chat : [];
-    for (let i = chat.length - 1; i >= 0; i--) {
+    const out = [];
+    for (let i = 0; i < chat.length; i++) {
       const m = chat[i];
-      if (m && m.is_user !== true && typeof m.mes === 'string') return { msg: m, index: i };
+      if (m && m.is_user !== true && typeof m.mes === 'string') out.push({ msg: m, index: i });
     }
-    return { msg: null, index: -1 };
+    return out;
   };
+  const lastAssistant = () => { const arr = aiMessages(); return arr.length ? arr[arr.length - 1] : { msg: null, index: -1 }; };
+  const prevAssistant = () => { const arr = aiMessages(); return arr.length >= 2 ? arr[arr.length - 2] : { msg: null, index: -1 }; };
+
+  const segsOf = (text) => {
+    const think = blocksOf(text, 'think_nya').concat(blocksOf(text, 'report_nya'));
+    const game = blocksOf(text, 'game');
+    const segments = [];
+    const push = (kind, arr) => arr.forEach((raw, i) => {
+      const t = norm(raw);
+      segments.push({ kind, i: i + 1, chars: raw.length, fnv: fnv(t), head: clip(t, 40), tail: clip(t.slice(-40), 40) });
+    });
+    push('think', think);
+    push('game', game);
+    return { think, game, segments, details: blocksOf(text, 'details').length, options: blocksOf(text, 'options').length };
+  };
+
+  const extraOf = (msg) => (msg && typeof msg.extra === 'object' && msg.extra) ? msg.extra : {};
 
   const buildFacts = () => {
     const c = getCtx();
     const { msg, index } = lastAssistant();
     const turn = mode.lastTurn || { requests: mode.requests, aiMsgs: mode.aiMsgs };
+    const ex = extraOf(msg);
     const F = {
       plugin: VERSION,
       time: new Date().toLocaleString('zh-CN'),
-      model: String(c?.chatMetadata?.main_model || c?.chatMetadata?.model || ''),
+      model: String(ex.model || c?.chatMetadata?.main_model || ''),
+      api: String(ex.api || ''),
       preset: String(c?.chatMetadata?.preset_name || ''),
       chat_length: Array.isArray(c?.chat) ? c.chat.length : -1,
       requests: turn.requests,
       ai_msgs: turn.aiMsgs,
       wired: mode.wired,
+      req_log: mode.reqLog.slice(),
       msg_index: index,
       msg_chars: 0,
       blocks: {},
       segments: [],
       extra_keys: [],
+      token_count: ex.token_count ?? null,
+      reasoning_chars: typeof ex.reasoning === 'string' ? ex.reasoning.length : (ex.reasoning ? String(ex.reasoning).length : 0),
+      reasoning_fnv: typeof ex.reasoning === 'string' && ex.reasoning ? fnv(norm(ex.reasoning)) : '',
       tool_calls: null,
+      prev: null,
     };
     if (!msg) return F;
 
     const text = String(msg.mes ?? '');
     F.msg_chars = text.length;
-    const think = blocksOf(text, 'think_nya').concat(blocksOf(text, 'report_nya'));
-    const game = blocksOf(text, 'game');
-    F.blocks = { think: think.length, game: game.length, details: blocksOf(text, 'details').length, options: blocksOf(text, 'options').length };
+    const s = segsOf(text);
+    F.blocks = { think: s.think.length, game: s.game.length, details: s.details, options: s.options };
+    F.segments = s.segments;
 
-    const push = (kind, arr) => arr.forEach((raw, i) => {
-      const t = norm(raw);
-      F.segments.push({ kind, i: i + 1, chars: raw.length, fnv: fnv(t), head: clip(t, 40), tail: clip(t.slice(-40), 40) });
-    });
-    push('think', think);
-    push('game', game);
-
-    const ex = msg.extra && typeof msg.extra === 'object' ? msg.extra : {};
-    F.extra_keys = Object.keys(ex);
     const tc = ex.tool_calls || ex.toolCalls;
     if (Array.isArray(tc)) F.tool_calls = tc.map(x => ({ name: x?.function?.name || x?.name || '?', args_chars: String(x?.function?.arguments ?? x?.args ?? '').length }));
+
+    const { msg: pm, index: pi } = prevAssistant();
+    if (pm) {
+      const ps = segsOf(String(pm.mes ?? ''));
+      F.prev = { index: pi, chars: String(pm.mes ?? '').length, think: ps.think.length, game: ps.game.length, segments: ps.segments };
+    }
     return F;
   };
 
@@ -100,21 +122,31 @@
     L.push('==== Round Probe 事实采集（无结论） ====');
     L.push(`插件版本 ${F.plugin}`);
     L.push(`时间 ${F.time}`);
-    L.push(`模型 ${F.model || '（空）'} | 预设 ${F.preset || '（空）'}`);
+    L.push(`模型 ${F.model || '（空）'} | 接口 ${F.api || '（空）'} | 预设 ${F.preset || '（空）'}`);
     L.push(`聊天消息总数 ${F.chat_length}`);
     L.push(`事件已挂接 ${F.wired}`);
-    L.push(`本轮请求次数 CHAT_COMPLETION_PROMPT_READY = ${F.requests}`);
-    L.push(`本轮 MESSAGE_RECEIVED = ${F.ai_msgs}`);
-    L.push(`末条AI消息 index=${F.msg_index} chars=${F.msg_chars}`);
-    if (F.msg_index < 0) return L.join('\n');
+    L.push(`本轮请求次数 = ${F.requests} | 本轮 MESSAGE_RECEIVED = ${F.ai_msgs}`);
+    if (F.req_log.length) {
+      L.push('请求日志：');
+      for (const r of F.req_log) L.push(`  #${r.n} msgs=${r.msgs} chars=${r.chars} lastRole=${r.lastRole} lastHead=${r.lastHead} dry=${r.dry}`);
+    } else {
+      L.push('请求日志：（空）');
+    }
+    L.push(`末条AI消息 index=${F.msg_index} chars=${F.msg_chars} token_count=${F.token_count}`);
     L.push(`块数 think=${F.blocks.think} game=${F.blocks.game} details=${F.blocks.details} options=${F.blocks.options}`);
+    L.push(`extra.reasoning chars=${F.reasoning_chars} fnv=${F.reasoning_fnv || '（空）'}`);
     L.push(`消息 extra 键 ${JSON.stringify(F.extra_keys)}`);
     L.push(`extra.tool_calls ${F.tool_calls ? JSON.stringify(F.tool_calls) : '（无）'}`);
-    L.push('分段：');
-    for (const s of F.segments) L.push(`  ${s.kind}[${s.i}] chars=${s.chars} fnv=${s.fnv} head=${s.head} tail=${s.tail}`);
+    if (F.msg_index < 0) return L.join('\n');
+    L.push('分段（末条消息）：');
+    for (const sg of F.segments) L.push(`  ${sg.kind}[${sg.i}] chars=${sg.chars} fnv=${sg.fnv} head=${sg.head} tail=${sg.tail}`);
     const same = (kind) => { const g = F.segments.filter(x => x.kind === kind); return g.length >= 2 ? g[0].fnv === g[1].fnv : null; };
-    L.push(`第1/2段 think 哈希相同 = ${String(same('think'))}`);
-    L.push(`第1/2段 game 哈希相同 = ${String(same('game'))}`);
+    L.push(`末条消息 第1/2段 think 哈希相同 = ${String(same('think'))}`);
+    L.push(`末条消息 第1/2段 game 哈希相同 = ${String(same('game'))}`);
+    if (F.prev) {
+      L.push(`上一条AI消息 index=${F.prev.index} chars=${F.prev.chars} think=${F.prev.think} game=${F.prev.game}`);
+      for (const sg of F.prev.segments) L.push(`  prev-${sg.kind}[${sg.i}] chars=${sg.chars} fnv=${sg.fnv}`);
+    }
     L.push('==== 采集结束 ====');
     return L.join('\n');
   };
@@ -131,15 +163,12 @@
       ta.setAttribute('readonly', 'readonly');
       ta.style.cssText = 'position:fixed;top:-1000px;left:0;opacity:0;';
       document.body.appendChild(ta);
-      ta.focus();
-      ta.select();
-      ta.setSelectionRange(0, text.length);
+      ta.focus(); ta.select(); ta.setSelectionRange(0, text.length);
       const ok = document.execCommand('copy');
       document.body.removeChild(ta);
       return ok;
     } catch { return false; }
   };
-
   const toast = (kind, msg) => {
     const t = getCtx()?.toastr || globalThis.toastr;
     if (t?.[kind]) { t[kind](msg, `Round Probe ${VERSION}`); return true; }
@@ -161,9 +190,7 @@
     </div>`;
 
     const result = await popup(html, POPUP_TYPE.CONFIRM, '', {
-      wide: true,
-      large: true,
-      allowVerticalScrolling: true,
+      wide: true, large: true, allowVerticalScrolling: true,
       customButtons: [
         { text: '复制事实', result: 1 },
         { text: '复制原文', result: 2 },
@@ -228,12 +255,7 @@
     mode.ui = true;
     return true;
   };
-
-  const renderPanel = () => {
-    const ta = document.getElementById('rp-report');
-    if (ta) ta.value = factsText();
-  };
-
+  const renderPanel = () => { const ta = document.getElementById('rp-report'); if (ta) ta.value = factsText(); };
   const openFallbackPanel = () => {
     ensureFallbackUi();
     const panel = document.getElementById('rp-panel');
@@ -247,8 +269,7 @@
   /* ---------- 5. 统一入口 ---------- */
   const openAll = async () => {
     try {
-      const ok = await openViaPopup();
-      if (ok) return;
+      if (await openViaPopup()) return;
       console.log(TAG, '原生弹窗不可用，改用自建面板');
       openFallbackPanel();
     } catch (e) { showFatal('打开面板失败', e); openFallbackPanel(); }
@@ -272,15 +293,43 @@
   };
 
   /* ---------- 7. 事件计数 ---------- */
+  const msgChars = (arr) => arr.reduce((n, m) => n + String(m?.content ?? m?.mes ?? '').length, 0);
+  const headOf = (m) => {
+    const raw = m?.content ?? m?.mes ?? '';
+    const s = typeof raw === 'string' ? raw : JSON.stringify(raw);
+    return clip(s, 60);
+  };
+
   const wire = () => {
     const c = getCtx();
     const es = c?.eventSource || globalThis.eventSource;
     const et = c?.eventTypes || globalThis.event_types || {};
     if (!es || typeof es.on !== 'function' || mode.wired) return !!mode.wired;
+
     const on = (key, fallback, fn) => { const t = et?.[key] ?? fallback; if (t) { es.on(t, fn); return true; } return false; };
-    on('MESSAGE_SENT', 'message_sent', () => { mode.requests = 0; mode.aiMsgs = 0; mode.lastTurn = null; });
-    on('CHAT_COMPLETION_PROMPT_READY', 'chat_completion_prompt_ready', () => { mode.requests += 1; });
-    on('MESSAGE_RECEIVED', 'message_received', () => { mode.aiMsgs += 1; mode.lastTurn = { requests: mode.requests, aiMsgs: mode.aiMsgs }; });
+
+    on('MESSAGE_SENT', 'message_sent', () => { mode.requests = 0; mode.aiMsgs = 0; mode.lastTurn = null; mode.reqLog = []; });
+    on('CHAT_COMPLETION_PROMPT_READY', 'chat_completion_prompt_ready', (payload) => {
+      try {
+        mode.requests += 1;
+        const chat = Array.isArray(payload) ? payload : (Array.isArray(payload?.chat) ? payload.chat : []);
+        const last = chat[chat.length - 1];
+        let role = '?';
+        if (last) role = typeof last.role === 'string' ? last.role : (last.is_user === true ? 'user' : 'unknown');
+        mode.reqLog.push({
+          n: mode.requests,
+          msgs: chat.length,
+          chars: msgChars(chat),
+          lastRole: role,
+          lastHead: headOf(last),
+          dry: String(payload?.dryRun ?? '-'),
+        });
+      } catch (e) { showFatal('记录请求失败', e); }
+    });
+    on('MESSAGE_RECEIVED', 'message_received', () => {
+      mode.aiMsgs += 1;
+      mode.lastTurn = { requests: mode.requests, aiMsgs: mode.aiMsgs };
+    });
     mode.wired = true;
     console.log(TAG, '事件已挂接');
     return true;
@@ -306,7 +355,6 @@
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
   else start();
 
-  /* 斜杠命令 /rp */
   try {
     const c = getCtx();
     if (c?.SlashCommandParser && c?.SlashCommand?.fromProps) {
@@ -327,16 +375,11 @@
     show: openFallbackPanel,
     copyFacts: async () => { const ok = await copyText(factsText()); toast(ok ? 'success' : 'warning', ok ? '已复制' : '复制失败'); return ok; },
     diag: () => ({
-      version: VERSION,
-      boots: mode.boots,
-      wired: mode.wired,
+      version: VERSION, boots: mode.boots, wired: mode.wired, requests: mode.requests,
+      reqLog: mode.reqLog.slice(),
       hasPopup: typeof getCtx()?.callGenericPopup === 'function',
-      hasPopupType: !!getCtx()?.POPUP_TYPE?.CONFIRM,
-      hasToastr: !!getCtx()?.toastr,
       wandItem: !!document.getElementById('rp-wand-item'),
       menuFound: !!document.getElementById('extensionsMenu'),
-      panel: !!document.getElementById('rp-panel'),
-      fab: !!document.getElementById('rp-fab'),
       errors: mode.errors.slice(),
     }),
   };
