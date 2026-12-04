@@ -6,7 +6,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '1.7.0';
+  const VERSION = '1.8.0';
   const TAG = `[RoundProbe v${VERSION}]`;
   const INSTANCE = Math.random().toString(36).slice(2, 8);
   const REPO_MANIFEST = 'https://raw.githubusercontent.com/zyc0711www0708/st-round-probe/main/manifest.json';
@@ -38,7 +38,7 @@
   const clip = (s, n = 40) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n)}…` : t; };
 
   /* ---------- 网络层：全页面单一包装 ---------- */
-  const NET_RE = /chat-completions\/generate|chat\/completions|completions|streamGenerateContent|generateContent/i;
+  const NET_RE = /\/generate(\?|$)|\/completions(\?|$)|streamGenerateContent|generateContent(\?|$)/i;
   const netRef = () => {
     if (!globalThis.__rpNet) globalThis.__rpNet = { log: [], wrapped: false, instances: 0 };
     return globalThis.__rpNet;
@@ -55,9 +55,22 @@
   const bodyInfo = (init) => {
     try {
       const b = init?.body;
-      if (typeof b !== 'string') return { bchars: null, bfnv: null, stream: null };
-      return { bchars: b.length, bfnv: fnv(b), stream: /"stream"\s*:\s*true/.test(b) };
-    } catch { return { bchars: null, bfnv: null, stream: null }; }
+      if (typeof b !== 'string') return { bchars: null, bfnv: null, stream: null, pmsgs: null, phead: null, pmvu: null };
+      const out = { bchars: b.length, bfnv: fnv(b), stream: /"stream"\s*:\s*true/.test(b), pmsgs: null, phead: null, pmvu: null };
+      try {
+        const j = JSON.parse(b);
+        const arr = Array.isArray(j?.messages) ? j.messages : (Array.isArray(j?.chat) ? j.chat : null);
+        if (arr) {
+          out.pmsgs = arr.length;
+          const last = arr[arr.length - 1];
+          const c = last?.content ?? last?.mes ?? '';
+          const s = typeof c === 'string' ? c : JSON.stringify(c);
+          out.phead = clip(s, 40);
+          out.pmvu = /^<mvu_delivery>/.test(s) || s.includes('<mvu_delivery>');
+        }
+      } catch { /* 非 JSON body */ }
+      return out;
+    } catch { return { bchars: null, bfnv: null, stream: null, pmsgs: null, phead: null, pmvu: null }; }
   };
   const wrapNetwork = () => {
     const w = globalThis;
@@ -216,7 +229,8 @@
     L.push(`事件层：真实请求 ${F.requests} | dry请求 ${F.dry_requests} | MVU请求 ${F.mvu_requests} | MESSAGE_RECEIVED ${F.ai_msgs}`);
     L.push(`网络层：实际发出 ${F.net_count} 次`);
     for (const nl of F.net_log) {
-      L.push(`  net#${nl.n} ${nl.t} ${nl.path} status=${nl.status ?? '未完成'} ms=${nl.ms ?? '?'} bodyChars=${nl.bchars ?? '?'} bodyFnv=${nl.bfnv ?? '?'} stream=${nl.stream ?? '?'} toolCalls=${nl.toolCalls ?? '?'}`);
+      const kind = nl.pmvu ? 'MVU' : (nl.pmsgs ? '正文' : '?');
+      L.push(`  net#${nl.n} ${nl.t} [${kind}] status=${nl.status ?? '未完成'} ms=${nl.ms ?? '?'} bodyChars=${nl.bchars ?? '?'} bodyFnv=${nl.bfnv ?? '?'} stream=${nl.stream ?? '?'} 载荷消息=${nl.pmsgs ?? '?'} 末条头=${nl.phead ?? '?'}`);
     }
     if (F.net_log.length) {
       const hv = F.net_log.map(x => x.bfnv).filter(Boolean);
