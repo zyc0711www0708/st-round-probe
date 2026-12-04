@@ -6,7 +6,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '1.10.0';
+  const VERSION = '1.11.0';
 
 /** 把 performance.now() 换算成 HH:MM:SS，用于和上游面板对时间 */
 const hhmmss = (t) => new Date(t).toTimeString().slice(0, 8);
@@ -123,6 +123,19 @@ const hhmmss = (t) => new Date(t).toTimeString().slice(0, 8);
                     const outTok = lastOf('completion_tokens');
                     const inTok = lastOf('prompt_tokens');
                     if (outTok != null || inTok != null) entry.usage = 'in=' + (inTok ?? '?') + ' out=' + (outTok ?? '?');
+                    /* 把响应里真正吐出的文本按字段拼起来量长度：区分「内容没落地」和「思考被酒馆丢了」 */
+                    const fields = { content: 0, arguments: 0, reasoning: 0, reasoning_content: 0, text: 0, thinking: 0 };
+                    for (const m of txt.matchAll(/"([a-z_]+)"\s*:\s*"((?:[^"\\]|\\.)*)"/g)) {
+                      const k = m[1];
+                      if (!(k in fields)) continue;
+                      let v = m[2];
+                      try { v = JSON.parse('"' + v + '"'); } catch { /* keep raw */ }
+                      fields[k] += v.length;
+                    }
+                    const upSum = Object.values(fields).reduce((a, b) => a + b, 0);
+                    if (upSum > 0) {
+                      entry.upText = Object.entries(fields).filter(([, v]) => v > 0).map(([k, v]) => k + '=' + v).join(' ') + ' 合计=' + upSum;
+                    }
                   } catch { /* ignore */ }
                 }).catch(() => { entry.rawErr = true; });
               }
@@ -255,6 +268,7 @@ const hhmmss = (t) => new Date(t).toTimeString().slice(0, 8);
       const kind = nl.pmvu ? 'MVU' : (nl.pmsgs ? '正文' : '?');
       L.push(`  net#${nl.n} ${nl.start || nl.t}→${nl.end || '未完成'} [${kind}] status=${nl.status ?? '未完成'} TTFB=${nl.ms ?? '?'}ms 全程=${nl.totalMs != null ? nl.totalMs + 'ms(' + nl.rawDone + ')' : '未测完'} usage=${nl.usage || '无'} bodyChars=${nl.bchars ?? '?'} bodyFnv=${nl.bfnv ?? '?'} stream=${nl.stream ?? '?'} 载荷消息=${nl.pmsgs ?? '?'} 末条头=${nl.phead ?? '?'}`);
       if (nl.rawChars != null) L.push(`      原始响应 rawChars=${nl.rawChars} rawFnv=${nl.rawFnv} 其中 <think_nya> 出现 ${nl.rawThink} 次 / <game> 出现 ${nl.rawGame} 次 / SSE data 行 ${nl.sseData}`);
+      if (nl.upText) L.push(`      上游吐出的文本 ${nl.upText}`);
     }
     if (F.net_log.length) {
       const hv = F.net_log.map(x => x.bfnv).filter(Boolean);
