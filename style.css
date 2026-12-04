@@ -1,0 +1,94 @@
+/* Round Probe —— 本轮双份诊断浮窗样式 */
+#rp-btn {
+  position: fixed;
+  right: max(12px, env(safe-area-inset-right));
+  bottom: calc(84px + env(safe-area-inset-bottom));
+  z-index: 10000;
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, .25);
+  background: rgba(28, 30, 38, .92);
+  color: #9fd0ff;
+  font: 600 11px/1.1 system-ui, sans-serif;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .35);
+  touch-action: manipulation;
+}
+#rp-btn .rp-badge {
+  font-size: 10px;
+  font-weight: 700;
+  color: #ffd479;
+}
+#rp-panel {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: calc(10px + env(safe-area-inset-bottom));
+  width: min(94vw, 460px);
+  max-height: 72vh;
+  z-index: 10001;
+  background: #14161c;
+  color: #e6e6e6;
+  border: 1px solid rgba(255, 255, 255, .18);
+  border-radius: 14px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, .5);
+  display: none;
+  flex-direction: column;
+  overflow: hidden;
+}
+#rp-panel.rp-open { display: flex; }
+#rp-panel .rp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, .12);
+  font: 600 13px/1.2 system-ui, sans-serif;
+  color: #9fd0ff;
+}
+#rp-panel .rp-head button {
+  background: none;
+  border: 0;
+  color: #bbb;
+  font-size: 18px;
+  line-height: 1;
+  padding: 4px 6px;
+}
+#rp-report {
+  width: 100%;
+  min-height: 180px;
+  max-height: 46vh;
+  resize: vertical;
+  border: 0;
+  outline: 0;
+  padding: 10px 12px;
+  background: #0f1116;
+  color: #d9d9d9;
+  font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace;
+  box-sizing: border-box;
+}
+#rp-panel .rp-actions {
+  display: flex;
+  gap: 8px;
+  padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
+  border-top: 1px solid rgba(255, 255, 255, .12);
+}
+#rp-panel .rp-actions button {
+  flex: 1;
+  padding: 9px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, .2);
+  background: #232733;
+  color: #e6e6e6;
+  font: 600 13px/1.2 system-ui, sans-serif;
+}
+#rp-panel .rp-actions button:active { background: #2e3444; }
+#rp-panel .rp-actions button.rp-primary {
+  background: #2b5c8a;
+  border-color: #3d79ae;
+}
