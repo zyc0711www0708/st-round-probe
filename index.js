@@ -7,9 +7,81 @@
 (() => {
   'use strict';
 
-  const VERSION = '1.4.0';
+  const VERSION = '1.5.0';
   const TAG = `[RoundProbe v${VERSION}]`;
-  const mode = { opened: false, wired: false, ui: false, requests: 0, dryRequests: 0, aiMsgs: 0, lastTurn: null, errors: [], boots: 0, reqLog: [] };
+  const mode = { opened: false, wired: false, ui: false, requests: 0, dryRequests: 0, aiMsgs: 0, lastTurn: null, errors: [], boots: 0, reqLog: [], netLog: [], netWrapped: false };
+
+  /* ---------- 0.5 网络层计数：HTTP 请求到底发了几次 ---------- */
+  const NET_RE = /(chat\/completions|completions|generateContent|messages|generate)$|\/v1\/(chat\/completions|completions)|streamGenerateContent/i;
+  const pathOf = (u) => {
+    try {
+      const s = String(u || '');
+      const i = s.indexOf('://');
+      const noHost = i >= 0 ? s.slice(s.indexOf('/', i + 3)) : s;
+      return clip(noHost.split('?')[0], 70);
+    } catch { return String(u || '').slice(0, 70); }
+  };
+  const wrapNetwork = () => {
+    const w = globalThis;
+    if (typeof w.fetch === 'function' && w.fetch.__rpWrapped) { mode.netWrapped = true; return true; }
+    const origFetch = w.fetch;
+    if (typeof origFetch === 'function') {
+      w.fetch = function (...args) {
+        let entry = null;
+        try {
+          const input = args[0];
+          const url = typeof input === 'string' ? input : (input && input.url) || '';
+          if (NET_RE.test(String(url))) {
+            entry = { n: mode.netLog.length + 1, t: new Date().toLocaleTimeString('zh-CN'), what: 'fetch', path: pathOf(url), status: null, ms: null, chars: null };
+            mode.netLog.push(entry);
+            mode._t0 = performance.now();
+          }
+        } catch { /* ignore */ }
+        const p = origFetch.apply(this, args);
+        if (entry && p && typeof p.then === 'function') {
+          const t0 = performance.now();
+          return Promise.resolve(p).then(async (res) => {
+            entry.status = res?.status ?? null;
+            entry.ms = Math.round(performance.now() - t0);
+            try {
+              const ct = String(res?.headers?.get?.('content-type') || '');
+              if (res && res.body && typeof res.clone === 'function' && /json/.test(ct)) {
+                const txt = await res.clone().text();
+                entry.chars = txt.length;
+                entry.tool_calls = (txt.match(/"tool_calls"/g) || []).length;
+                entry.nerr = txt.includes('"error"');
+              }
+            } catch { /* body peek optional */ }
+            return res;
+          }, (err) => { entry.status = 'ERR'; entry.ms = Math.round(performance.now() - t0); throw err; });
+        }
+        return p;
+      };
+    }
+    const X = globalThis.XMLHttpRequest;
+    if (X && X.prototype && typeof X.prototype.open === 'function' && !X.prototype.__rpPatched) {
+      const oOpen = X.prototype.open;
+      X.prototype.open = function (method, url, ...rest) {
+        if (NET_RE.test(String(url))) {
+          this.__rp = { n: mode.netLog.length + 1, t: new Date().toLocaleTimeString('zh-CN'), what: 'xhr', url, path: pathOf(url), status: null, ms: null, method };
+          mode.netLog.push(this.__rp);
+        }
+        return oOpen.call(this, method, url, ...rest);
+      };
+      const oSend = X.prototype.send;
+      X.prototype.send = function (...a) {
+        if (this.__rp) {
+          const t0 = performance.now();
+          this.addEventListener('loadend', () => { this.__rp.status = this.status; this.__rp.ms = Math.round(performance.now() - t0); });
+        }
+        return oSend.apply(this, a);
+      };
+      X.prototype.__rpPatched = true;
+    }
+    mode.netWrapped = true;
+    if (typeof w.fetch === 'function') { try { w.fetch.__rpWrapped = true; } catch { /* ignore */ } }
+    return mode.netWrapped;
+  };
 
   const getCtx = () => { try { return globalThis.SillyTavern?.getContext?.() ?? null; } catch { return null; } };
 
@@ -97,6 +169,8 @@
       ai_msgs: turn.aiMsgs,
       wired: mode.wired,
       req_log: mode.reqLog.slice(),
+      net_count: mode.netLog.length,
+      net_log: mode.netLog.slice(),
       msg_index: index,
       msg_chars: 0,
       blocks: {},
@@ -139,6 +213,13 @@
     L.push(`聊天消息总数 ${F.chat_length}`);
     L.push(`事件已挂接 ${F.wired}`);
     L.push(`真实请求 ${F.requests} 次 | dry=true 影子请求 ${F.dry_requests} 次 | MESSAGE_RECEIVED ${F.ai_msgs}`);
+    L.push(`网络层实际发出 ${mode.netLog.length} 次（fetch/xhr，已挂在 ${mode.netWrapped}）`);
+    for (const nl of mode.netLog) {
+      L.push(`  net#${nl.n} ${nl.what} ${nl.path} status=${nl.status ?? '进行中'} ms=${nl.ms ?? '?'} respChars=${nl.chars ?? '?'} tool_calls出现${nl.tool_calls ?? '?'}次`);
+    }
+    if (mode.netLog.length !== F.requests + F.dry_requests) {
+      L.push(`（提示：事件层 REAL+DRY=${F.requests + F.dry_requests}，网络层=${mode.netLog.length}，两者不等说明有请求没走 fetch/xhr 或事件重发）`);
+    }
     if (F.req_log.length) {
       L.push('请求日志（按发生顺序）：');
       for (const r of F.req_log) {
@@ -309,7 +390,7 @@
     if (!es || typeof es.on !== 'function' || mode.wired) return !!mode.wired;
     const on = (key, fallback, fn) => { const t = et?.[key] ?? fallback; if (t) { es.on(t, fn); return true; } return false; };
 
-    on('MESSAGE_SENT', 'message_sent', () => { mode.requests = 0; mode.dryRequests = 0; mode.aiMsgs = 0; mode.lastTurn = null; mode.reqLog = []; });
+    on('MESSAGE_SENT', 'message_sent', () => { mode.requests = 0; mode.dryRequests = 0; mode.aiMsgs = 0; mode.lastTurn = null; mode.reqLog = []; mode.netLog = []; try { wrapNetwork(); } catch { /* 可能被页面重载覆盖 */ } });
 
     on('CHAT_COMPLETION_PROMPT_READY', 'chat_completion_prompt_ready', (payload) => {
       try {
@@ -343,6 +424,7 @@
   /* ---------- 8. 启动 ---------- */
   const start = () => {
     mode.boots += 1;
+    try { wrapNetwork(); } catch (e) { showFatal('挂网络计数失败', e); }
     try { ensureFallbackUi(); } catch (e) { showFatal('建界面失败', e); }
     try { wire(); } catch (e) { showFatal('挂事件失败', e); }
     let n = 0;
@@ -382,6 +464,7 @@
     diag: () => ({
       version: VERSION, boots: mode.boots, wired: mode.wired,
       requests: mode.requests, dryRequests: mode.dryRequests, reqLog: mode.reqLog.slice(),
+      netLog: mode.netLog.slice(), netWrapped: mode.netWrapped,
       hasPopup: typeof getCtx()?.callGenericPopup === 'function',
       wandItem: !!document.getElementById('rp-wand-item'),
       errors: mode.errors.slice(),
