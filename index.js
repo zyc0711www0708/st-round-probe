@@ -6,7 +6,10 @@
 (() => {
   'use strict';
 
-  const VERSION = '1.9.0';
+  const VERSION = '1.10.0';
+
+/** 把 performance.now() 换算成 HH:MM:SS，用于和上游面板对时间 */
+const hhmmss = (t) => new Date(t).toTimeString().slice(0, 8);
   const TAG = `[RoundProbe v${VERSION}]`;
   const INSTANCE = Math.random().toString(36).slice(2, 8);
   const REPO_MANIFEST = 'https://raw.githubusercontent.com/zyc0711www0708/st-round-probe/main/manifest.json';
@@ -91,11 +94,13 @@
           }
         } catch { /* ignore */ }
         const t0 = performance.now();
+        if (entry) entry.start = hhmmss(t0);
         const p = origFetch.apply(this, args);
         if (entry && p && typeof p.then === 'function') {
           return Promise.resolve(p).then((res) => {
             entry.status = res?.status ?? null;
             entry.ms = Math.round(performance.now() - t0);
+            entry.end = hhmmss(performance.now());
             /* 旁路读取原始响应（不阻塞酒馆自己的流）：用来判断「重复是在网络层就已存在」还是「酒馆组装时才出现」 */
             try {
               if (res && typeof res.clone === 'function') {
@@ -103,10 +108,19 @@
                 Promise.resolve().then(() => dup.text()).then((txt) => {
                   try {
                     entry.rawChars = txt.length;
-                    entry.rawThink = (txt.match(/<think_nya~?>/g) || []).length;
-                    entry.rawGame = (txt.match(/<game~?>/g) || []).length;
+                    const plain = txt.replace(/\\u003c/g, '<').replace(/\\u003e/g, '>').replace(/\\"/g, '"');
+                    entry.rawThink = (plain.match(/<think_nya~?>/g) || []).length;
+                    entry.rawGame = (plain.match(/<game~?>/g) || []).length;
                     entry.sseData = (txt.match(/^\s*data:/gm) || []).length;
                     entry.rawFnv = fnv(txt);
+                    const lastOf = (key) => {
+                      const rx = new RegExp('"' + key + '"\\s*:\\s*(\\d+)', 'g');
+                      const hit = [...plain.matchAll(rx)];
+                      return hit.length ? Number(hit[hit.length - 1][1]) : null;
+                    };
+                    const outTok = lastOf('completion_tokens');
+                    const inTok = lastOf('prompt_tokens');
+                    if (outTok != null || inTok != null) entry.usage = 'in=' + (inTok ?? '?') + ' out=' + (outTok ?? '?');
                   } catch { /* ignore */ }
                 }).catch(() => { entry.rawErr = true; });
               }
@@ -237,7 +251,7 @@
     L.push(`网络层：实际发出 ${F.net_count} 次`);
     for (const nl of F.net_log) {
       const kind = nl.pmvu ? 'MVU' : (nl.pmsgs ? '正文' : '?');
-      L.push(`  net#${nl.n} ${nl.t} [${kind}] status=${nl.status ?? '未完成'} ms=${nl.ms ?? '?'} bodyChars=${nl.bchars ?? '?'} bodyFnv=${nl.bfnv ?? '?'} stream=${nl.stream ?? '?'} 载荷消息=${nl.pmsgs ?? '?'} 末条头=${nl.phead ?? '?'}`);
+      L.push(`  net#${nl.n} ${nl.start || nl.t}→${nl.end || '未完成'} [${kind}] status=${nl.status ?? '未完成'} ms=${nl.ms ?? '?'} usage=${nl.usage || '无'} bodyChars=${nl.bchars ?? '?'} bodyFnv=${nl.bfnv ?? '?'} stream=${nl.stream ?? '?'} 载荷消息=${nl.pmsgs ?? '?'} 末条头=${nl.phead ?? '?'}`);
       if (nl.rawChars != null) L.push(`      原始响应 rawChars=${nl.rawChars} rawFnv=${nl.rawFnv} 其中 <think_nya> 出现 ${nl.rawThink} 次 / <game> 出现 ${nl.rawGame} 次 / SSE data 行 ${nl.sseData}`);
     }
     if (F.net_log.length) {
