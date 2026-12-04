@@ -1,91 +1,18 @@
-/* Round Probe v1.4.0 —— 本轮事实采集器
- * v1.4 修正两处关键口径：
- *  1) 提取 <game>/<details>/<options> 前先剥掉 <think_nya> 区域，避免把思维链里引用标签的句子误当成内容块；
- *  2) 请求分「真实请求」与「dry=true 影子请求」，并统计每个请求里的 tool/assistant 条数与末三条角色。
- * 原则不变：只报事实，不下结论。
+/* Round Probe v1.6.0 —— 本轮事实采集器
+ * v1.6：网络层计数改为「全页面单一包装」（防止扩展被加载两次导致一条请求记两笔），
+ *       并额外记录每次 HTTP 请求的 body 长度/哈希/是否流式，用来判断两次请求是不是同一份 payload。
+ * 原则：只报事实，不下结论。
  */
 (() => {
   'use strict';
 
-  const VERSION = '1.5.0';
+  const VERSION = '1.6.0';
   const TAG = `[RoundProbe v${VERSION}]`;
-  const mode = { opened: false, wired: false, ui: false, requests: 0, dryRequests: 0, aiMsgs: 0, lastTurn: null, errors: [], boots: 0, reqLog: [], netLog: [], netWrapped: false };
-
-  /* ---------- 0.5 网络层计数：HTTP 请求到底发了几次 ---------- */
-  const NET_RE = /(chat\/completions|completions|generateContent|messages|generate)$|\/v1\/(chat\/completions|completions)|streamGenerateContent/i;
-  const pathOf = (u) => {
-    try {
-      const s = String(u || '');
-      const i = s.indexOf('://');
-      const noHost = i >= 0 ? s.slice(s.indexOf('/', i + 3)) : s;
-      return clip(noHost.split('?')[0], 70);
-    } catch { return String(u || '').slice(0, 70); }
-  };
-  const wrapNetwork = () => {
-    const w = globalThis;
-    if (typeof w.fetch === 'function' && w.fetch.__rpWrapped) { mode.netWrapped = true; return true; }
-    const origFetch = w.fetch;
-    if (typeof origFetch === 'function') {
-      w.fetch = function (...args) {
-        let entry = null;
-        try {
-          const input = args[0];
-          const url = typeof input === 'string' ? input : (input && input.url) || '';
-          if (NET_RE.test(String(url))) {
-            entry = { n: mode.netLog.length + 1, t: new Date().toLocaleTimeString('zh-CN'), what: 'fetch', path: pathOf(url), status: null, ms: null, chars: null };
-            mode.netLog.push(entry);
-            mode._t0 = performance.now();
-          }
-        } catch { /* ignore */ }
-        const p = origFetch.apply(this, args);
-        if (entry && p && typeof p.then === 'function') {
-          const t0 = performance.now();
-          return Promise.resolve(p).then(async (res) => {
-            entry.status = res?.status ?? null;
-            entry.ms = Math.round(performance.now() - t0);
-            try {
-              const ct = String(res?.headers?.get?.('content-type') || '');
-              if (res && res.body && typeof res.clone === 'function' && /json/.test(ct)) {
-                const txt = await res.clone().text();
-                entry.chars = txt.length;
-                entry.tool_calls = (txt.match(/"tool_calls"/g) || []).length;
-                entry.nerr = txt.includes('"error"');
-              }
-            } catch { /* body peek optional */ }
-            return res;
-          }, (err) => { entry.status = 'ERR'; entry.ms = Math.round(performance.now() - t0); throw err; });
-        }
-        return p;
-      };
-    }
-    const X = globalThis.XMLHttpRequest;
-    if (X && X.prototype && typeof X.prototype.open === 'function' && !X.prototype.__rpPatched) {
-      const oOpen = X.prototype.open;
-      X.prototype.open = function (method, url, ...rest) {
-        if (NET_RE.test(String(url))) {
-          this.__rp = { n: mode.netLog.length + 1, t: new Date().toLocaleTimeString('zh-CN'), what: 'xhr', url, path: pathOf(url), status: null, ms: null, method };
-          mode.netLog.push(this.__rp);
-        }
-        return oOpen.call(this, method, url, ...rest);
-      };
-      const oSend = X.prototype.send;
-      X.prototype.send = function (...a) {
-        if (this.__rp) {
-          const t0 = performance.now();
-          this.addEventListener('loadend', () => { this.__rp.status = this.status; this.__rp.ms = Math.round(performance.now() - t0); });
-        }
-        return oSend.apply(this, a);
-      };
-      X.prototype.__rpPatched = true;
-    }
-    mode.netWrapped = true;
-    if (typeof w.fetch === 'function') { try { w.fetch.__rpWrapped = true; } catch { /* ignore */ } }
-    return mode.netWrapped;
-  };
+  const INSTANCE = Math.random().toString(36).slice(2, 8);
+  const mode = { opened: false, wired: false, ui: false, requests: 0, dryRequests: 0, mvuRequests: 0, aiMsgs: 0, lastTurn: null, errors: [], boots: 0, reqLog: [] };
 
   const getCtx = () => { try { return globalThis.SillyTavern?.getContext?.() ?? null; } catch { return null; } };
 
-  /* ---------- 0. 错误出口 ---------- */
   const showFatal = (where, err) => {
     try {
       const text = `${where}: ${err && (err.stack || err.message || err)}`;
@@ -104,11 +31,98 @@
     } catch { /* ignore */ }
   };
 
-  /* ---------- 1. 文本工具 ---------- */
   const norm = (s) => String(s ?? '').replace(/\r\n?/g, '\n').replace(/[ \t\u3000]+/g, ' ').replace(/\n{2,}/g, '\n').trim();
   const fnv = (s) => { let h = 0x811c9dc5; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; } return h.toString(16).padStart(8, '0'); };
   const clip = (s, n = 40) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n)}…` : t; };
 
+  /* ---------- 网络层：全页面单一包装 ---------- */
+  const NET_RE = /chat-completions\/generate|chat\/completions|completions|streamGenerateContent|generateContent/i;
+  const netRef = () => {
+    if (!globalThis.__rpNet) globalThis.__rpNet = { log: [], wrapped: false, instances: 0 };
+    return globalThis.__rpNet;
+  };
+  const netLog = () => netRef().log;
+  const pathOf = (u) => {
+    try {
+      const s = String(u || '');
+      const i = s.indexOf('://');
+      const noHost = i >= 0 ? s.slice(s.indexOf('/', i + 3)) : s;
+      return clip(noHost.split('?')[0], 60);
+    } catch { return String(u || '').slice(0, 60); }
+  };
+  const bodyInfo = (init) => {
+    try {
+      const b = init?.body;
+      if (typeof b !== 'string') return { bchars: null, bfnv: null, stream: null };
+      return { bchars: b.length, bfnv: fnv(b), stream: /"stream"\s*:\s*true/.test(b) };
+    } catch { return { bchars: null, bfnv: null, stream: null }; }
+  };
+  const wrapNetwork = () => {
+    const w = globalThis;
+    const R = netRef();
+    R.instances += 1;
+    if (R.wrapped) return true;
+    const origFetch = w.fetch;
+    if (typeof origFetch === 'function') {
+      w.fetch = function (...args) {
+        let entry = null;
+        try {
+          const input = args[0];
+          const url = typeof input === 'string' ? input : (input && input.url) || '';
+          if (NET_RE.test(String(url))) {
+            const bi = bodyInfo(args[1]);
+            entry = { n: R.log.length + 1, t: new Date().toLocaleTimeString('zh-CN'), what: 'fetch', path: pathOf(url), status: null, ms: null, respChars: null, toolCalls: null, ...bi, by: INSTANCE };
+            R.log.push(entry);
+          }
+        } catch { /* ignore */ }
+        const t0 = performance.now();
+        const p = origFetch.apply(this, args);
+        if (entry && p && typeof p.then === 'function') {
+          return Promise.resolve(p).then(async (res) => {
+            entry.status = res?.status ?? null;
+            entry.ms = Math.round(performance.now() - t0);
+            try {
+              const ct = String(res?.headers?.get?.('content-type') || '');
+              if (res && res.body && typeof res.clone === 'function' && /json/.test(ct)) {
+                const txt = await res.clone().text();
+                entry.respChars = txt.length;
+                entry.toolCalls = (txt.match(/"tool_calls"/g) || []).length;
+              }
+            } catch { /* optional */ }
+            return res;
+          }, (err) => { entry.status = 'ERR'; entry.ms = Math.round(performance.now() - t0); throw err; });
+        }
+        return p;
+      };
+    }
+    const X = globalThis.XMLHttpRequest;
+    if (X && X.prototype && typeof X.prototype.open === 'function' && !X.prototype.__rpPatched) {
+      const oOpen = X.prototype.open;
+      X.prototype.open = function (method, url, ...rest) {
+        if (NET_RE.test(String(url))) {
+          this.__rp = { n: R.log.length + 1, t: new Date().toLocaleTimeString('zh-CN'), what: 'xhr', path: pathOf(url), method, status: null, ms: null, bchars: null, bfnv: null, by: INSTANCE };
+          R.log.push(this.__rp);
+        }
+        return oOpen.call(this, method, url, ...rest);
+      };
+      const oSend = X.prototype.send;
+      X.prototype.send = function (payload) {
+        if (this.__rp) {
+          const bi = bodyInfo({ body: payload });
+          Object.assign(this.__rp, bi);
+          const t0 = performance.now();
+          this.addEventListener('loadend', () => { this.__rp.status = this.status; this.__rp.ms = Math.round(performance.now() - t0); });
+        }
+        return oSend.call(this, payload);
+      };
+      X.prototype.__rpPatched = true;
+    }
+    R.wrapped = true;
+    return true;
+  };
+  const resetNet = () => { const l = netLog(); l.length = 0; };
+
+  /* ---------- 文本块 ---------- */
   const THINK_RE = /<think_nya~?>[\s\S]*?<\/think_nya~?>|<report_nya~?>[\s\S]*?<\/report_nya~?>/gi;
   const blocksOf = (text, name) => {
     const out = [];
@@ -118,16 +132,14 @@
     return out;
   };
   const stripThink = (text) => String(text ?? '').replace(THINK_RE, '');
-
   const segsOf = (text) => {
     const raw = String(text ?? '');
     const think = blocksOf(raw, 'think_nya').concat(blocksOf(raw, 'report_nya'));
-    // 关键修正：内容块只从「剥掉思考区域」的文本里找
     const body = stripThink(raw);
     const game = blocksOf(body, 'game');
     const details = blocksOf(body, 'details');
     const options = blocksOf(body, 'options');
-    const strayGame = blocksOf(raw, 'game').length - game.length; // 落在思考区里的误报数，仅用于说明
+    const strayGame = blocksOf(raw, 'game').length - game.length;
     const segments = [];
     const push = (kind, arr) => arr.forEach((t2, i) => {
       const t = norm(t2);
@@ -151,38 +163,26 @@
   const prevAssistant = () => { const a = aiMessages(); return a.length >= 2 ? a[a.length - 2] : { msg: null, index: -1 }; };
   const extraOf = (msg) => (msg && typeof msg.extra === 'object' && msg.extra) ? msg.extra : {};
 
-  /* ---------- 2. 事实 ---------- */
+  /* ---------- 事实 ---------- */
   const buildFacts = () => {
     const c = getCtx();
     const { msg, index } = lastAssistant();
-    const turn = mode.lastTurn || { requests: mode.requests, dryRequests: mode.dryRequests, aiMsgs: mode.aiMsgs };
+    const turn = mode.lastTurn || { requests: mode.requests, dryRequests: mode.dryRequests, mvuRequests: mode.mvuRequests, aiMsgs: mode.aiMsgs };
     const ex = extraOf(msg);
     const F = {
-      plugin: VERSION,
-      time: new Date().toLocaleString('zh-CN'),
+      plugin: VERSION, instance: INSTANCE, time: new Date().toLocaleString('zh-CN'),
       model: String(ex.model || c?.chatMetadata?.main_model || ''),
       api: String(ex.api || ''),
       preset: String(c?.chatMetadata?.preset_name || ''),
       chat_length: Array.isArray(c?.chat) ? c.chat.length : -1,
-      requests: turn.requests,
-      dry_requests: turn.dryRequests,
-      ai_msgs: turn.aiMsgs,
-      wired: mode.wired,
-      req_log: mode.reqLog.slice(),
-      net_count: mode.netLog.length,
-      net_log: mode.netLog.slice(),
-      msg_index: index,
-      msg_chars: 0,
-      blocks: {},
-      stray_game: 0,
-      segments: [],
-      extra_keys: [],
-      token_count: ex.token_count ?? null,
-      reasoning_chars: typeof ex.reasoning === 'string' ? ex.reasoning.length : (ex.reasoning ? String(ex.reasoning).length : 0),
-      reasoning_fnv: typeof ex.reasoning === 'string' && ex.reasoning ? fnv(norm(ex.reasoning)) : '',
-      tool_calls: null,
-      prev: null,
+      requests: turn.requests, dry_requests: turn.dryRequests, mvu_requests: turn.mvuRequests, ai_msgs: turn.aiMsgs,
+      wired: mode.wired, boots: mode.boots, instances: netRef().instances,
+      req_log: mode.reqLog.slice(), net_count: netLog().length, net_log: netLog().slice(),
+      msg_index: index, msg_chars: 0, blocks: {}, stray_game: 0, segments: [],
+      extra_keys: [], token_count: ex.token_count ?? null,
+      reasoning_chars: 0, reasoning_fnv: '', tool_calls: null, prev: null,
     };
+    if (typeof ex.reasoning === 'string' && ex.reasoning) { F.reasoning_chars = ex.reasoning.length; F.reasoning_fnv = fnv(norm(ex.reasoning)); }
     if (!msg) return F;
 
     const text = String(msg.mes ?? '');
@@ -207,41 +207,35 @@
     const F = buildFacts();
     const L = [];
     L.push('==== Round Probe 事实采集（无结论） ====');
-    L.push(`插件版本 ${F.plugin}`);
+    L.push(`插件 ${F.plugin} / 实例 ${F.instance} / 加载次数 ${F.boots} / 网络包装实例 ${F.instances}`);
     L.push(`时间 ${F.time}`);
     L.push(`模型 ${F.model || '（空）'} | 接口 ${F.api || '（空）'} | 预设 ${F.preset || '（空）'}`);
-    L.push(`聊天消息总数 ${F.chat_length}`);
-    L.push(`事件已挂接 ${F.wired}`);
-    L.push(`真实请求 ${F.requests} 次 | dry=true 影子请求 ${F.dry_requests} 次 | MESSAGE_RECEIVED ${F.ai_msgs}`);
-    L.push(`网络层实际发出 ${mode.netLog.length} 次（fetch/xhr，已挂在 ${mode.netWrapped}）`);
-    for (const nl of mode.netLog) {
-      L.push(`  net#${nl.n} ${nl.what} ${nl.path} status=${nl.status ?? '进行中'} ms=${nl.ms ?? '?'} respChars=${nl.chars ?? '?'} tool_calls出现${nl.tool_calls ?? '?'}次`);
+    L.push(`聊天消息总数 ${F.chat_length} | 事件已挂接 ${F.wired}`);
+    L.push(`事件层：真实请求 ${F.requests} | dry请求 ${F.dry_requests} | MVU请求 ${F.mvu_requests} | MESSAGE_RECEIVED ${F.ai_msgs}`);
+    L.push(`网络层：实际发出 ${F.net_count} 次`);
+    for (const nl of F.net_log) {
+      L.push(`  net#${nl.n} ${nl.t} ${nl.path} status=${nl.status ?? '未完成'} ms=${nl.ms ?? '?'} bodyChars=${nl.bchars ?? '?'} bodyFnv=${nl.bfnv ?? '?'} stream=${nl.stream ?? '?'} toolCalls=${nl.toolCalls ?? '?'}`);
     }
-    if (mode.netLog.length !== F.requests + F.dry_requests) {
-      L.push(`（提示：事件层 REAL+DRY=${F.requests + F.dry_requests}，网络层=${mode.netLog.length}，两者不等说明有请求没走 fetch/xhr 或事件重发）`);
+    if (F.net_log.length) {
+      const hv = F.net_log.map(x => x.bfnv).filter(Boolean);
+      const uniq = [...new Set(hv)];
+      L.push(`  网络层 body 哈希去重后 ${uniq.length} 种${uniq.length && uniq.length < hv.length ? '（即存在字节相同的重复发送）' : ''}`);
     }
     if (F.req_log.length) {
-      L.push('请求日志（按发生顺序）：');
-      for (const r of F.req_log) {
-        L.push(`  #${r.n} ${r.dry ? 'DRY' : 'REAL'} msgs=${r.msgs} chars=${r.chars} tool=${r.tool} asst=${r.asst} last3=${r.last3} head=${r.lastHead}`);
-      }
-    } else {
-      L.push('请求日志：（空）');
-    }
+      L.push('事件层请求日志：');
+      for (const r of F.req_log) L.push(`  #${r.n} ${r.dry ? 'DRY' : (r.mvu ? 'MVU' : 'REAL')} msgs=${r.msgs} chars=${r.chars} tool=${r.tool} asst=${r.asst} last3=${r.last3} head=${r.lastHead}`);
+    } else L.push('事件层请求日志：（空）');
     L.push(`末条AI消息 index=${F.msg_index} chars=${F.msg_chars} token_count=${F.token_count}`);
-    L.push(`块数（已剔除思考区内的标签）think=${F.blocks.think} game=${F.blocks.game} details=${F.blocks.details} options=${F.blocks.options}`);
-    if (F.stray_game) L.push(`（另有 ${F.stray_game} 个 <game> 出现在 think_nya 内部，已按误报忽略）`);
-    L.push(`extra.reasoning chars=${F.reasoning_chars} fnv=${F.reasoning_fnv || '（空）'}`);
-    L.push(`消息 extra 键 ${JSON.stringify(F.extra_keys)}`);
+    L.push(`块数 think=${F.blocks.think} game=${F.blocks.game} details=${F.blocks.details} options=${F.blocks.options}${F.stray_game ? `（另有 ${F.stray_game} 个 thinking 区内的 <game> 已忽略）` : ''}`);
+    L.push(`extra.reasoning chars=${F.reasoning_chars} fnv=${F.reasoning_fnv || '（空）'} | extra 键 ${JSON.stringify(F.extra_keys)}`);
     L.push(`extra.tool_calls ${F.tool_calls ? JSON.stringify(F.tool_calls) : '（无）'}`);
     if (F.msg_index < 0) return L.join('\n');
     L.push('分段（末条消息）：');
-    for (const sg of F.segments) L.push(`  ${sg.kind}[${sg.i}] chars=${sg.chars} fnv=${sg.fnv} head=${sg.head} tail=${sg.tail}`);
+    for (const sg of F.segments) L.push(`  ${sg.kind}[${sg.i}] chars=${sg.chars} fnv=${sg.fnv} head=${sg.head}`);
     const same = (kind) => { const g = F.segments.filter(x => x.kind === kind); return g.length >= 2 ? g[0].fnv === g[1].fnv : null; };
-    L.push(`末条消息 第1/2段 think 哈希相同 = ${String(same('think'))}`);
-    L.push(`末条消息 第1/2段 game 哈希相同 = ${String(same('game'))}`);
+    L.push(`末条消息 第1/2段 think 相同=${String(same('think'))} | game 相同=${String(same('game'))}`);
     if (F.prev) {
-      L.push(`上一条AI消息 index=${F.prev.index} chars=${F.prev.chars} think=${F.prev.think} game=${F.prev.game}`);
+      L.push(`上一条AI index=${F.prev.index} chars=${F.prev.chars} think=${F.prev.think} game=${F.prev.game}`);
       for (const sg of F.prev.segments) L.push(`  prev-${sg.kind}[${sg.i}] chars=${sg.chars} fnv=${sg.fnv}`);
     }
     L.push('==== 采集结束 ====');
@@ -250,7 +244,7 @@
   const jsonText = () => JSON.stringify(buildFacts(), null, 1);
   const rawText = () => { const { msg } = lastAssistant(); return msg ? String(msg.mes ?? '') : ''; };
 
-  /* ---------- 3. 复制 ---------- */
+  /* ---------- 复制 ---------- */
   const copyText = async (text) => {
     if (!text) return false;
     try { if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); return true; } } catch { /* next */ }
@@ -272,7 +266,7 @@
     return false;
   };
 
-  /* ---------- 4. 原生弹窗 ---------- */
+  /* ---------- 原生弹窗 ---------- */
   const escapeHtml = (s) => String(s ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
   const openViaPopup = async () => {
     const c = getCtx();
@@ -290,13 +284,13 @@
         { text: '关闭', result: 0 },
       ],
     });
-    if (result === 1) { const ok = await copyText(factsText()); toast(ok ? 'success' : 'warning', ok ? '事实已复制，去粘贴' : '复制失败，请长按文字手动选'); }
+    if (result === 1) { const ok = await copyText(factsText()); toast(ok ? 'success' : 'warning', ok ? '事实已复制' : '复制失败，请长按文字手动选'); }
     if (result === 2) { const ok = await copyText(rawText()); toast(ok ? 'success' : 'warning', ok ? '原文已复制' : '复制失败，请长按文字手动选'); }
     if (result === 3) { const ok = await copyText(jsonText()); toast(ok ? 'success' : 'warning', ok ? 'JSON 已复制' : '复制失败，请长按文字手动选'); }
     return true;
   };
 
-  /* ---------- 5. 兜底面板 ---------- */
+  /* ---------- 兜底面板 ---------- */
   const S = {
     fab: 'position:fixed;right:10px;bottom:86px;z-index:2147483000;width:46px;height:46px;border-radius:50%;border:1px solid rgba(0,0,0,.25);background:#3d7eff;color:#fff;font-size:20px;line-height:44px;text-align:center;box-shadow:0 2px 10px rgba(0,0,0,.28);cursor:pointer;user-select:none;padding:0;',
     panel: 'position:fixed;left:0;right:0;bottom:0;z-index:2147483001;background:#1b1b1f;color:#e8e8ea;border-radius:12px 12px 0 0;box-shadow:0 -6px 24px rgba(0,0,0,.45);padding:10px 10px 14px;display:none;',
@@ -354,11 +348,11 @@
   };
 
   const openAll = async () => {
-    try { if (await openViaPopup()) return; console.log(TAG, '原生弹窗不可用，改用自建面板'); openFallbackPanel(); }
+    try { if (await openViaPopup()) return; openFallbackPanel(); }
     catch (e) { showFatal('打开面板失败', e); openFallbackPanel(); }
   };
 
-  /* ---------- 6. 魔法棒 ---------- */
+  /* ---------- 魔法棒 ---------- */
   const ensureWandItem = () => {
     const menu = document.getElementById('extensionsMenu');
     if (!menu) return false;
@@ -375,13 +369,9 @@
     return true;
   };
 
-  /* ---------- 7. 事件 ---------- */
+  /* ---------- 事件 ---------- */
   const msgChars = (arr) => arr.reduce((n, m) => n + String(m?.content ?? m?.mes ?? '').length, 0);
-  const headOf = (m) => {
-    const raw = m?.content ?? m?.mes ?? '';
-    const s = typeof raw === 'string' ? raw : JSON.stringify(raw);
-    return clip(s, 50);
-  };
+  const headOf = (m) => { const raw = m?.content ?? m?.mes ?? ''; const s = typeof raw === 'string' ? raw : JSON.stringify(raw); return clip(s, 46); };
 
   const wire = () => {
     const c = getCtx();
@@ -390,38 +380,35 @@
     if (!es || typeof es.on !== 'function' || mode.wired) return !!mode.wired;
     const on = (key, fallback, fn) => { const t = et?.[key] ?? fallback; if (t) { es.on(t, fn); return true; } return false; };
 
-    on('MESSAGE_SENT', 'message_sent', () => { mode.requests = 0; mode.dryRequests = 0; mode.aiMsgs = 0; mode.lastTurn = null; mode.reqLog = []; mode.netLog = []; try { wrapNetwork(); } catch { /* 可能被页面重载覆盖 */ } });
+    on('MESSAGE_SENT', 'message_sent', () => {
+      mode.requests = 0; mode.dryRequests = 0; mode.mvuRequests = 0; mode.aiMsgs = 0;
+      mode.lastTurn = null; mode.reqLog = []; resetNet();
+      try { wrapNetwork(); } catch { /* ignore */ }
+    });
 
     on('CHAT_COMPLETION_PROMPT_READY', 'chat_completion_prompt_ready', (payload) => {
       try {
         const chat = Array.isArray(payload) ? payload : (Array.isArray(payload?.chat) ? payload.chat : []);
         const dry = String(payload?.dryRun ?? '').toLowerCase() === 'true' || payload?.dryRun === true;
-        if (dry) mode.dryRequests += 1; else mode.requests += 1;
-        const roles = chat.map(m => String(typeof m?.role === 'string' ? m.role : (m?.is_user === true ? 'user' : '?')));
         const last = chat[chat.length - 1];
-        mode.reqLog.push({
-          n: mode.reqLog.length + 1,
-          dry,
-          msgs: chat.length,
-          chars: msgChars(chat),
-          tool: roles.filter(r => r === 'tool').length,
-          asst: roles.filter(r => r === 'assistant').length,
-          last3: roles.slice(-3).join(','),
-          lastHead: headOf(last),
-        });
+        const head = headOf(last);
+        const mvu = /^<mvu_delivery>/.test(head);
+        if (dry) mode.dryRequests += 1; else if (mvu) mode.mvuRequests += 1; else mode.requests += 1;
+        const roles = chat.map(m => String(typeof m?.role === 'string' ? m.role : (m?.is_user === true ? 'user' : '?')));
+        mode.reqLog.push({ n: mode.reqLog.length + 1, dry, mvu, msgs: chat.length, chars: msgChars(chat), tool: roles.filter(r => r === 'tool').length, asst: roles.filter(r => r === 'assistant').length, last3: roles.slice(-3).join(','), lastHead: head });
       } catch (e) { showFatal('记录请求失败', e); }
     });
 
     on('MESSAGE_RECEIVED', 'message_received', () => {
       mode.aiMsgs += 1;
-      mode.lastTurn = { requests: mode.requests, dryRequests: mode.dryRequests, aiMsgs: mode.aiMsgs };
+      mode.lastTurn = { requests: mode.requests, dryRequests: mode.dryRequests, mvuRequests: mode.mvuRequests, aiMsgs: mode.aiMsgs };
     });
     mode.wired = true;
     console.log(TAG, '事件已挂接');
     return true;
   };
 
-  /* ---------- 8. 启动 ---------- */
+  /* ---------- 启动 ---------- */
   const start = () => {
     mode.boots += 1;
     try { wrapNetwork(); } catch (e) { showFatal('挂网络计数失败', e); }
@@ -433,10 +420,10 @@
       try { ensureWandItem(); } catch (e) { showFatal('补建菜单项失败', e); }
       try { if (!mode.wired) wire(); } catch { /* retry */ }
       try { ensureFallbackUi(); } catch { /* retry */ }
-      if (document.getElementById('rp-wand-item') && mode.wired) { clearInterval(timer); console.log(TAG, '启动完成，入口就绪'); }
+      if (document.getElementById('rp-wand-item') && mode.wired) { clearInterval(timer); }
       if (n > 240) clearInterval(timer);
     }, 500);
-    try { ensureWandItem(); } catch { /* retry in timer */ }
+    try { ensureWandItem(); } catch { /* retry */ }
   };
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
@@ -445,30 +432,15 @@
   try {
     const c = getCtx();
     if (c?.SlashCommandParser && c?.SlashCommand?.fromProps) {
-      c.SlashCommandParser.addCommandObject(c.SlashCommand.fromProps({
-        name: 'rp',
-        callback: () => { openAll(); return ''; },
-        helpString: '打开 Round Probe 本轮事实面板',
-      }));
+      c.SlashCommandParser.addCommandObject(c.SlashCommand.fromProps({ name: 'rp', callback: () => { openAll(); return ''; }, helpString: '打开 Round Probe 本轮事实面板' }));
     }
   } catch (e) { console.log(TAG, '斜杠命令注册失败（不影响使用）', e?.message); }
 
   globalThis.roundProbe = {
-    version: VERSION,
-    facts: factsText,
-    json: jsonText,
-    raw: rawText,
-    open: openAll,
-    show: openFallbackPanel,
+    version: VERSION, instance: INSTANCE,
+    facts: factsText, json: jsonText, raw: rawText, open: openAll, show: openFallbackPanel,
     copyFacts: async () => { const ok = await copyText(factsText()); toast(ok ? 'success' : 'warning', ok ? '已复制' : '复制失败'); return ok; },
-    diag: () => ({
-      version: VERSION, boots: mode.boots, wired: mode.wired,
-      requests: mode.requests, dryRequests: mode.dryRequests, reqLog: mode.reqLog.slice(),
-      netLog: mode.netLog.slice(), netWrapped: mode.netWrapped,
-      hasPopup: typeof getCtx()?.callGenericPopup === 'function',
-      wandItem: !!document.getElementById('rp-wand-item'),
-      errors: mode.errors.slice(),
-    }),
+    diag: () => ({ version: VERSION, instance: INSTANCE, boots: mode.boots, wired: mode.wired, requests: mode.requests, dryRequests: mode.dryRequests, mvuRequests: mode.mvuRequests, reqLog: mode.reqLog.slice(), netLog: netLog().slice(), netInstances: netRef().instances, wandItem: !!document.getElementById('rp-wand-item'), errors: mode.errors.slice() }),
   };
   console.log(TAG, '已加载', new Date().toLocaleString('zh-CN'));
 })();
